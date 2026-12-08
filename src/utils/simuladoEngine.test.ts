@@ -18,6 +18,7 @@ import {
   createSimuladoAttempt,
   getRegisteredQuestionResolution,
   gradeSimuladoAttempt,
+  resetSimuladoAttempt,
   updateAttemptAnswer,
 } from './simuladoEngine';
 import type {
@@ -432,4 +433,24 @@ test('TESTE I: preserves separate attempts, compares improvement across retakes,
   const totalWrong = discPerf.reduce((s, d) => s + d.wrongCount, 0);
   assert.equal(totalCorrect, 4); // 1 + 3
   assert.equal(totalWrong, 4); // 3 + 1
+});
+
+test('resetSimuladoAttempt clears all marked answers, currentIndex, and elapsedSeconds cleanly', () => {
+  const db = loadFullDb();
+  const catalog = buildSimuladoExamCatalog(db, provasJson, []);
+  const tp2026 = catalog.find(
+    (c) => c.examId === 'TRANSPETRO_2026_3_DUTOS_TERMINAIS'
+  )!;
+
+  let draft = createSimuladoAttempt(tp2026);
+  draft = updateAttemptAnswer(draft, tp2026.specificQuestions[0].id, 'A');
+  draft = updateAttemptAnswer(draft, tp2026.specificQuestions[1].id, 'B');
+  draft = { ...draft, currentIndex: 12, elapsedSeconds: 345 };
+
+  const reset = resetSimuladoAttempt(draft);
+  assert.equal(reset.status, 'in_progress');
+  assert.deepEqual(reset.answers, {});
+  assert.equal(reset.currentIndex, 0);
+  assert.equal(reset.elapsedSeconds, 0);
+  assert.equal(reset.attemptId, draft.attemptId);
 });

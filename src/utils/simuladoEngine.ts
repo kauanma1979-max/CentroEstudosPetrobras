@@ -444,6 +444,22 @@ export function updateAttemptAnswer(
   };
 }
 
+export function resetSimuladoAttempt(
+  attempt: SimuladoAttemptRecord
+): SimuladoAttemptRecord {
+  if (attempt.status !== 'in_progress') {
+    return attempt;
+  }
+  const nowIso = new Date().toISOString();
+  return {
+    ...attempt,
+    answers: {},
+    currentIndex: 0,
+    elapsedSeconds: 0,
+    updatedAt: nowIso,
+  };
+}
+
 export function abandonSimuladoAttempt(
   attempt: SimuladoAttemptRecord
 ): SimuladoAttemptRecord {

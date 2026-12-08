@@ -3,7 +3,6 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   BarChart2,
-  CheckCircle2,
   Clock,
   Eye,
   Minus,
@@ -54,6 +53,11 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
   );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const visibleAttempts = useMemo(
+    () => attempts.filter((a) => a.status !== 'abandoned'),
+    [attempts]
+  );
+
   const qMap = useMemo(
     () => new Map(allQuestions.map((q) => [q.id, q])),
     [allQuestions]
@@ -62,7 +66,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
   const orderedAttempts = useMemo(() => {
     const attemptNumberMap = new Map<string, number>();
     const perExamCounter = new Map<string, number>();
-    const chronological = [...attempts].sort((a, b) =>
+    const chronological = [...visibleAttempts].sort((a, b) =>
       a.startedAt.localeCompare(b.startedAt)
     );
     for (const att of chronological) {
@@ -71,7 +75,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
       attemptNumberMap.set(att.attemptId, nextNum);
     }
 
-    return [...attempts]
+    return [...visibleAttempts]
       .sort((a, b) =>
         (b.updatedAt || b.startedAt).localeCompare(a.updatedAt || a.startedAt)
       )
@@ -79,7 +83,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
         attempt: att,
         attemptNumber: attemptNumberMap.get(att.attemptId) || 1,
       }));
-  }, [attempts]);
+  }, [visibleAttempts]);
 
   const comparableExams = useMemo(
     () => catalog.filter((ex) => ex.completedAttempts.length >= 2),
@@ -99,50 +103,44 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
   const comparison = useMemo(
     () =>
       activeComparisonExamKey
-        ? buildExamAttemptComparison(attempts, activeComparisonExamKey)
+        ? buildExamAttemptComparison(visibleAttempts, activeComparisonExamKey)
         : null,
-    [attempts, activeComparisonExamKey]
+    [visibleAttempts, activeComparisonExamKey]
   );
 
   const consolidatedDisciplines = useMemo(
-    () => buildConsolidatedDisciplinePerformance(attempts),
-    [attempts]
+    () => buildConsolidatedDisciplinePerformance(visibleAttempts),
+    [visibleAttempts]
   );
 
   const resolveQuestionsByIds = (ids: string[]) =>
     ids.map((id) => qMap.get(id)).filter((q): q is QuestionRecord => Boolean(q));
 
-  const renderStatusPill = (status: SimuladoAttemptRecord['status']) => {
+  const renderStatusIndicator = (status: SimuladoAttemptRecord['status']) => {
     if (status === 'in_progress') {
       return (
-        <span className="inline-flex items-center gap-1 rounded border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--brand-primary-ink)]">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--brand-primary-ink)]">
+          <span className="h-2 w-2 rounded-full bg-[var(--brand-primary)]" />
           Em andamento
         </span>
       );
     }
-    if (status === 'abandoned') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-muted)]">
-          Abandonada
-        </span>
-      );
-    }
     return (
-      <span className="inline-flex items-center gap-1 rounded border border-[var(--status-success-border)] bg-[var(--status-success-bg)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--status-success)]">
-        <CheckCircle2 className="h-3 w-3" />
+      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--status-success)]">
+        <span className="h-2 w-2 rounded-full bg-[var(--status-success)]" />
         Concluída
       </span>
     );
   };
 
-  if (attempts.length === 0) {
+  if (visibleAttempts.length === 0) {
     return (
       <section className="ui-card border-dashed p-8 text-center">
         <h2 className="ui-section-title">
-          Nenhuma tentativa de simulado registrada ainda
+          Nenhuma tentativa de simulado salva ainda
         </h2>
         <p className="mx-auto mt-1 max-w-lg text-xs text-[var(--text-muted)]">
-          Escolha uma das provas disponíveis na aba Simulados para iniciar sua primeira simulação em condições reais. Todas as tentativas ficam armazenadas separadamente para comparação e análise por disciplina.
+          Escolha uma das provas disponíveis na aba Simulados para iniciar sua simulação. Tentativas finalizadas e progressos salvos manualmente ficam registrados aqui para comparação e análise por disciplina.
         </p>
       </section>
     );
@@ -159,7 +157,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
         className="ui-card overflow-hidden"
         aria-label="Desempenho consolidado por disciplina e assunto nos simulados"
       >
-        <div className="border-b border-[var(--border-subtle)] px-5 py-4">
+        <div className="border-b border-[var(--border-subtle)] px-5 py-4 sm:px-6">
           <h2 className="ui-section-title">
             Desempenho Consolidado por Disciplina (Simulados Concluídos)
           </h2>
@@ -176,13 +174,13 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] font-semibold text-[var(--text-secondary)]">
-                  <th className="px-5 py-3">Disciplina</th>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 font-semibold text-[var(--text-secondary)]">
+                  <th className="px-5 py-3 sm:px-6">Disciplina</th>
                   <th className="px-3 py-3 text-right">Questões</th>
                   <th className="px-3 py-3 text-right">Acertos</th>
                   <th className="px-3 py-3 text-right">Erros</th>
                   <th className="px-3 py-3 text-right">Em branco</th>
-                  <th className="px-5 py-3 text-right">Aproveitamento</th>
+                  <th className="px-5 py-3 text-right sm:px-6">Aproveitamento</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -198,7 +196,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                         isExpanded ? 'bg-[var(--brand-primary-soft)]/50' : ''
                       }`}
                     >
-                      <td className="px-5 py-3 font-semibold text-[var(--brand-primary-ink)]">
+                      <td className="px-5 py-3 font-semibold text-[var(--brand-primary-ink)] sm:px-6">
                         {row.discipline}
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums">
@@ -213,7 +211,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                       <td className="px-3 py-3 text-right font-mono text-[var(--text-muted)] tabular-nums">
                         {row.blankCount}
                       </td>
-                      <td className="px-5 py-3 text-right font-mono font-bold tabular-nums">
+                      <td className="px-5 py-3 text-right font-mono font-bold tabular-nums sm:px-6">
                         {row.accuracyPct !== null
                           ? `${row.accuracyPct.toFixed(1)}%`
                           : '—'}
@@ -226,9 +224,9 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
           </div>
         )}
 
-        {/* Drilldown Panel for Selected Discipline */}
+        {/* Drilldown Panel for Selected Discipline (Clean Hairline Rows) */}
         {activeExpandedRow && (
-          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/55 p-5">
+          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/35 p-5 sm:px-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="font-display text-sm font-bold text-[var(--text-primary)]">
@@ -286,15 +284,15 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
             </div>
 
             {activeExpandedRow.topErrorTopics.length > 0 ? (
-              <div className="mt-3.5">
+              <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
                 <div className="ui-kicker mb-2">
                   Assuntos com Maior Incidência de Erros nesta Disciplina
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
                   {activeExpandedRow.topErrorTopics.slice(0, 6).map((t) => (
                     <div
                       key={t.topic}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-white px-3 py-2 text-xs"
+                      className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] py-1.5 text-xs"
                     >
                       <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
                         {t.topic}
@@ -317,10 +315,10 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
 
       {/* 2. Attempt-to-Attempt Comparison for the Same Exam (§17) */}
       <section
-        className="ui-card p-5"
+        className="ui-card overflow-hidden"
         aria-label="Comparação entre tentativas da mesma prova"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-4 sm:px-6">
           <div>
             <h2 className="ui-section-title flex items-center gap-2">
               <TrendingUp className="h-4 w-4 text-[var(--brand-primary)]" />
@@ -348,14 +346,15 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
         </div>
 
         {!comparison ? (
-          <div className="mt-4 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface-subtle)]/40 p-5 text-center text-xs text-[var(--text-muted)]">
+          <div className="p-6 text-center text-xs text-[var(--text-muted)]">
             Conclua pelo menos 2 tentativas da mesma prova para desbloquear a comparação evolutiva entre tentativas.
           </div>
         ) : (
-          <div className="mt-4 space-y-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="ui-surface-subtle p-3.5">
-                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+          <div>
+            {/* Hairline-divided 4-column comparison strip */}
+            <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] border-b border-[var(--border-subtle)] sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+              <div className="px-5 py-4 sm:px-6">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Primeiro resultado
                 </div>
                 <div className="mt-1 font-mono text-xl font-bold text-[var(--text-primary)] tabular-nums">
@@ -372,8 +371,8 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                 </div>
               </div>
 
-              <div className="ui-surface-subtle p-3.5">
-                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="px-5 py-4 sm:px-6">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Resultado mais recente
                 </div>
                 <div className="mt-1 font-mono text-xl font-bold text-[var(--brand-primary-ink)] tabular-nums">
@@ -390,8 +389,8 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                 </div>
               </div>
 
-              <div className="ui-surface-subtle p-3.5">
-                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="px-5 py-4 sm:px-6">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Melhor resultado
                 </div>
                 <div className="mt-1 font-mono text-xl font-bold text-[var(--status-success)] tabular-nums">
@@ -405,8 +404,8 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                 </div>
               </div>
 
-              <div className="ui-surface-subtle p-3.5">
-                <div className="text-[11px] font-medium text-[var(--text-muted)]">
+              <div className="px-5 py-4 sm:px-6">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   Evolução percentual
                 </div>
                 <div className="mt-1 flex items-center gap-1.5 font-mono text-xl font-bold tabular-nums">
@@ -435,8 +434,9 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <div className="rounded-lg border border-[var(--border-subtle)] p-4">
+            {/* Hairline-divided topic comparison */}
+            <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+              <div className="p-5 sm:px-6">
                 <div className="text-xs font-semibold text-[var(--status-success)]">
                   Assuntos em que houve melhora ({comparison.improvedTopics.length})
                 </div>
@@ -445,11 +445,11 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                     Ainda não há assuntos com evolução positiva entre a 1ª e a última tentativa.
                   </p>
                 ) : (
-                  <div className="mt-2 space-y-1.5">
+                  <div className="mt-2.5 divide-y divide-[var(--border-subtle)]">
                     {comparison.improvedTopics.slice(0, 6).map((t) => (
                       <div
                         key={t.topic}
-                        className="flex items-center justify-between gap-2 text-xs"
+                        className="flex items-center justify-between gap-2 py-1.5 text-xs"
                       >
                         <span className="min-w-0 truncate text-[var(--text-primary)]">
                           {t.topic}
@@ -464,7 +464,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                 )}
               </div>
 
-              <div className="rounded-lg border border-[var(--border-subtle)] p-4">
+              <div className="p-5 sm:px-6">
                 <div className="text-xs font-semibold text-[var(--status-error)]">
                   Assuntos em que os erros continuam ({comparison.persistentErrorTopics.length})
                 </div>
@@ -473,11 +473,11 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                     Nenhum assunto com erro reincidente entre as tentativas desta prova.
                   </p>
                 ) : (
-                  <div className="mt-2 space-y-1.5">
+                  <div className="mt-2.5 divide-y divide-[var(--border-subtle)]">
                     {comparison.persistentErrorTopics.slice(0, 6).map((t) => (
                       <div
                         key={t.topic}
-                        className="flex items-center justify-between gap-2 text-xs"
+                        className="flex items-center justify-between gap-2 py-1.5 text-xs"
                       >
                         <span className="min-w-0 truncate text-[var(--text-primary)]">
                           {t.topic}
@@ -501,21 +501,21 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
         className="ui-card overflow-hidden"
         aria-label="Histórico completo de tentativas de simulados"
       >
-        <div className="border-b border-[var(--border-subtle)] px-5 py-4">
+        <div className="border-b border-[var(--border-subtle)] px-5 py-4 sm:px-6">
           <h2 className="ui-section-title flex items-center gap-2">
             <BarChart2 className="h-4 w-4 text-[var(--brand-primary)]" />
             Histórico de Tentativas ({orderedAttempts.length})
           </h2>
           <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-            Cada tentativa fica salva separadamente. Tentativas abandonadas não são contabilizadas como erro ou resultado final.
+            Cada tentativa finalizada ou salva manualmente fica registrada separadamente para comparação evolutiva.
           </p>
         </div>
 
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] font-semibold text-[var(--text-secondary)]">
-                <th className="px-4 py-3">Prova / Tentativa</th>
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/70 font-semibold text-[var(--text-secondary)]">
+                <th className="px-5 py-3 sm:px-6">Prova / Tentativa</th>
                 <th className="px-3 py-3">Data</th>
                 <th className="px-3 py-3 text-right">Questões</th>
                 <th className="px-3 py-3 text-right">Acertos</th>
@@ -524,7 +524,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                 <th className="px-3 py-3 text-right">Aproveitamento</th>
                 <th className="px-3 py-3">Temas com mais erros</th>
                 <th className="px-3 py-3">Situação</th>
-                <th className="px-4 py-3 text-right">Ações</th>
+                <th className="px-5 py-3 text-right sm:px-6">Ações</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -544,7 +544,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                     key={att.attemptId}
                     className="transition-colors hover:bg-[var(--bg-surface-hover)]"
                   >
-                    <td className="px-4 py-3">
+                    <td className="px-5 py-3 sm:px-6">
                       <div className="font-semibold text-[var(--text-primary)]">
                         {att.examName}
                       </div>
@@ -596,9 +596,9 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                       )}
                     </td>
                     <td className="px-3 py-3 whitespace-nowrap">
-                      {renderStatusPill(att.status)}
+                      {renderStatusIndicator(att.status)}
                     </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                    <td className="px-5 py-3 text-right whitespace-nowrap sm:px-6">
                       <div className="inline-flex items-center gap-1.5">
                         {att.status === 'in_progress' && (
                           <button
@@ -607,7 +607,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                             className="ui-btn-primary !min-h-[32px] !px-2.5 !py-1 text-[11px]"
                           >
                             <Play className="h-3 w-3" />
-                            CONTINUAR
+                            <span>CONTINUAR</span>
                           </button>
                         )}
                         {att.status === 'completed' && (
@@ -617,7 +617,7 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                             className="ui-btn-secondary !min-h-[32px] !px-2.5 !py-1 text-[11px]"
                           >
                             <Eye className="h-3 w-3" />
-                            Relatório
+                            <span>Relatório</span>
                           </button>
                         )}
                         {confirmDeleteId === att.attemptId ? (
