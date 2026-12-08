@@ -4,9 +4,11 @@ import {
   AlertCircle,
   BarChart3,
   BookOpen,
+  BookOpenCheck,
   Brain,
   CheckCircle2,
   CheckSquare,
+  ClipboardCheck,
   Download,
   FileCheck2,
   GitCompare,
@@ -64,12 +66,15 @@ import { ReasoningTypeView } from './components/ReasoningTypeView';
 import { QuestionEngineeringView } from './components/QuestionEngineeringView';
 import { PerformanceDashboardView } from './components/PerformanceDashboardView';
 import { StudyPlannerSimuladoView } from './components/StudyPlannerSimuladoView';
+import { Cesgranrio14AnalysisView } from './components/Cesgranrio14AnalysisView';
+import { SimuladosView } from './components/simulados/SimuladosView';
 import { QuestionDrilldownDrawer } from './components/QuestionDrilldownDrawer';
 import { AddExamModal } from './components/AddExamModal';
 
 type NavTabId =
   | 'pareto'
   | 'original-bank'
+  | 'exam-analysis-cg14'
   | 'locator'
   | 'syllabus'
   | 'ranking'
@@ -83,7 +88,8 @@ type NavTabId =
   | 'reasoning'
   | 'engineering'
   | 'performance'
-  | 'planner';
+  | 'planner'
+  | 'simulados';
 
 interface NavGroup {
   id: string;
@@ -102,6 +108,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'pareto', label: 'Pareto 80/20 Geral', icon: PieChart },
       { id: 'original-bank', label: 'Banco de Questões — Provas Originais', icon: FileCheck2 },
+      { id: 'exam-analysis-cg14', label: 'Análise da última prova Transpetro', icon: BookOpenCheck },
       { id: 'locator', label: 'Localizador de Questões', icon: Search },
       { id: 'syllabus', label: 'Mapa do Edital', icon: BookOpen },
       { id: 'ranking', label: 'Ranking de Assuntos', icon: BarChart3 },
@@ -132,6 +139,7 @@ const NAV_GROUPS: NavGroup[] = [
     id: 'estudante',
     label: 'Desempenho e Plano',
     items: [
+      { id: 'simulados', label: 'SIMULADOS', icon: ClipboardCheck },
       { id: 'performance', label: 'Desempenho Individual', icon: Activity },
       { id: 'planner', label: 'Planejador e Simulados', icon: Target },
     ],
@@ -910,6 +918,8 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'exam-analysis-cg14' && <Cesgranrio14AnalysisView />}
+
               {activeTab === 'locator' && (
                 <SmartLocatorView
                   questions={allQuestions}
@@ -1032,6 +1042,27 @@ export default function App() {
                   onSaveSimuladoBatch={handleSaveSimuladoBatch}
                   onSelectQuestion={handleSelectQuestion}
                   onInspectQuestions={handleInspectQuestions}
+                />
+              )}
+
+              {activeTab === 'simulados' && (
+                <SimuladosView
+                  questions={allQuestions}
+                  provasMeta={provasMeta}
+                  studiesMap={studiesMap}
+                  onInspectQuestions={handleInspectQuestions}
+                  onNavigateToPlatformTab={(tab, question) => {
+                    if (tab === 'original-bank' && question) {
+                      setOriginalBankTarget({
+                        questionKey:
+                          question.questionId ||
+                          question.appLookupKey ||
+                          question.id,
+                        filters: null,
+                      });
+                    }
+                    setActiveTab(tab);
+                  }}
                 />
               )}
             </div>

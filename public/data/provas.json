@@ -223,5 +223,58 @@
     "answer_key_source_pdf": "2026 - ANSA - OPERAÇÃO GABARITO(1).pdf",
     "answer_key_source_page": 2,
     "note": "The derivative PDF contains only original pages that contain questions from the specific-knowledge section. Basic-knowledge question pages are excluded."
+  },
+  {
+    "exam_id": "TRANSPETRO_2026_3_DUTOS_TERMINAIS",
+    "exam_name": "Transpetro 2026.3 — Ênfase 4: Dutos e Terminais",
+    "company": "Transpetro",
+    "year": 2026,
+    "bank": "CESGRANRIO",
+    "emphasis": "Ênfase 4 — Dutos e Terminais",
+    "question_type": "multiple_choice",
+    "question_count": 40,
+    "question_number_range": [
+      21,
+      60
+    ],
+    "specific_questions_only": true,
+    "excluded_basic_question_range": [
+      1,
+      20
+    ],
+    "source_pdf_original_name": "413c6640-1038-41b3-921a-ece9c465896f.pdf",
+    "source_pdf_sha256": "d40531b2b04ba3bc99cf397c460fb3892c17d52671fc388fe4eb7503c475e305",
+    "source_pdf_total_pages": 18,
+    "specific_pdf_path": "specific_pdfs/TRANSPETRO_2026_3_DUTOS_TERMINAIS_somente_conhecimentos_especificos.pdf",
+    "specific_pdf_page_count": 10,
+    "original_to_specific_pdf_page_map": {
+      "7": 1,
+      "8": 2,
+      "9": 3,
+      "10": 4,
+      "11": 5,
+      "12": 6,
+      "13": 7,
+      "14": 8,
+      "15": 9,
+      "16": 10
+    },
+    "specific_pages_in_original_pdf": [
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "answer_key_status": "official_final",
+    "answer_key_status_label": "Gabarito oficial definitivo",
+    "answer_key_source_pdf": "5254fcae-9066-43c2-bea0-82fefa99ff14_514c2a75.pdf",
+    "answer_key_source_page": 2,
+    "note": "The derivative PDF contains only original pages (7–16) with specific-knowledge questions (21–60). Basic-knowledge question pages (1–20) are excluded; page 17 periodic table is stored separately in reference_materials."
   }
 ]

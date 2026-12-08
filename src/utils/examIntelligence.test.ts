@@ -91,19 +91,19 @@ const DEFAULT_FILTERS: LocatorFilters = {
   statusDesempenho: 'Todos',
 };
 
-test('unifies both CSVs into exactly 270 traceable questions across 5 exams', () => {
+test('unifies both CSVs into exactly 310 traceable questions across 6 exams', () => {
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
-  assert.equal(db.length, 270);
+  assert.equal(db.length, 310);
 
   const exams = buildExamSummaries(db);
-  assert.equal(exams.length, 5);
+  assert.equal(exams.length, 6);
 
   const totalByExam = exams.reduce((acc, e) => acc + e.totalQuestoes, 0);
-  assert.equal(totalByExam, 270);
+  assert.equal(totalByExam, 310);
 
   // Verify unique exam + question combination
   const uniqueIds = new Set(db.map((q) => q.id));
-  assert.equal(uniqueIds.size, 270);
+  assert.equal(uniqueIds.size, 310);
 });
 
 test('traceability resolves Question 96 unambiguously by exam + number', () => {
@@ -135,13 +135,13 @@ test('smart locator query for "Bombas centrífugas" finds matching traceable ite
   assert.ok(results.some((q) => q.prova.includes('ANSA 2026') && q.questao === 96));
 });
 
-test('Pareto 80/20 calculation sums to 270 and identifies vital 80% core vs complementary', () => {
+test('Pareto 80/20 calculation sums to 310 and identifies vital 80% core vs complementary', () => {
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
   const pareto = calculatePareto(db);
 
   assert.ok(pareto.length > 0);
   const freqSum = pareto.reduce((sum, r) => sum + r.frequencia, 0);
-  assert.equal(freqSum, 270);
+  assert.equal(freqSum, 310);
 
   const pctSum = pareto.reduce((sum, r) => sum + r.percentual, 0);
   assert.ok(Math.abs(pctSum - 100) < 0.01);
@@ -178,7 +178,7 @@ test('3-level ranking calculates descending order across grupo, area, and subtop
   assert.ok(bySubtopico[0].frequencia >= bySubtopico[1].frequencia);
   assert.equal(
     byGrupo.reduce((s, r) => s + r.frequencia, 0),
-    270
+    310
   );
 });
 
@@ -232,12 +232,12 @@ test('adding a new exam recalculates total questions and Pareto distribution', (
   });
 
   const updatedDb = [...db, ...extraRecords];
-  assert.equal(updatedDb.length, 272);
+  assert.equal(updatedDb.length, 312);
 
   const updatedPareto = calculatePareto(updatedDb);
   assert.equal(
     updatedPareto.reduce((s, r) => s + r.frequencia, 0),
-    272
+    312
   );
   const equipRow = updatedPareto.find(
     (r) => r.grupo === 'Equipamentos, Tubulações e Bombas'
@@ -250,9 +250,9 @@ test('board comparison contrasts CESGRANRIO vs CEBRASPE across all 5 technical c
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
   const comp = buildBoardComparison(db);
 
-  assert.equal(comp.cesgranrioTotal, 80);
+  assert.equal(comp.cesgranrioTotal, 120);
   assert.equal(comp.cebraspeTotal, 190);
-  assert.equal(comp.cesgranrioTotal + comp.cebraspeTotal, 270);
+  assert.equal(comp.cesgranrioTotal + comp.cebraspeTotal, 310);
   assert.ok(comp.criterios.some((c) => c.criterio === 'Frequência de Química'));
   assert.ok(comp.criterios.some((c) => c.criterio === 'Frequência de Física'));
   assert.ok(comp.criterios.some((c) => c.criterio === 'Instrumentação'));
@@ -261,11 +261,11 @@ test('board comparison contrasts CESGRANRIO vs CEBRASPE across all 5 technical c
 
   const patternSumCes = comp.padroes.reduce((s, p) => s + p.cesgranrioCount, 0);
   const patternSumCeb = comp.padroes.reduce((s, p) => s + p.cebraspeCount, 0);
-  assert.equal(patternSumCes, 80);
+  assert.equal(patternSumCes, 120);
   assert.equal(patternSumCeb, 190);
 });
 
-test('historical evolution tracks chronological sequence across all 5 exams', () => {
+test('historical evolution tracks chronological sequence across all 6 exams', () => {
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
   const evo = buildHistoricalEvolution(db, 'grupo');
 
@@ -274,7 +274,14 @@ test('historical evolution tracks chronological sequence across all 5 exams', ()
   assert.ok(thermo);
   assert.deepEqual(
     thermo.pontos.map((p) => p.concursoCurto),
-    ['Transpetro 2018', 'Petrobras 2023.1', 'Petrobras 2023.2', 'Transpetro 2023.1', 'ANSA 2026']
+    [
+      'Transpetro 2018',
+      'Petrobras 2023.1',
+      'Petrobras 2023.2',
+      'Transpetro 2023.1',
+      'ANSA 2026',
+      'Transpetro 2026.3',
+    ]
   );
   assert.equal(
     thermo.pontos.reduce((s, p) => s + p.frequencia, 0),
@@ -287,7 +294,7 @@ test('common and exclusive matrix classifies topics across companies and exams',
   const editalMatrix = buildCommonAndExclusiveMatrix(db, 'edital');
 
   assert.deepEqual(editalMatrix.empresas, ['Transpetro', 'Petrobras', 'ANSA']);
-  assert.equal(editalMatrix.provas.length, 5);
+  assert.equal(editalMatrix.provas.length, 6);
 
   const estequio = editalMatrix.rows.find((r) => r.tema.includes('Estequiometria'));
   assert.ok(estequio);
@@ -319,22 +326,24 @@ test('adherence audit classifies direct, correlata, and review-needed items with
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
   const audit = buildAdherenceAudit(db);
 
-  assert.equal(audit.length, 270);
+  assert.equal(audit.length, 310);
   const correlatas = audit.filter((a) => a.categoria === 'correlata');
   assert.equal(correlatas.length, 4);
   assert.ok(correlatas.every((c) => c.justificativa.length > 10));
 
   const revisao = audit.filter((a) => a.categoria === 'revisao');
   assert.ok(revisao.length > 0);
+  const semCorrespondencia = audit.filter((a) => a.categoria === 'sem_correspondencia');
+  assert.equal(semCorrespondencia.length, 40);
 });
 
-test('subject depth decomposes Química e Físico-Química (89q) and Química Orgânica subtopics', () => {
+test('subject depth decomposes Química e Físico-Química (100q) and Química Orgânica subtopics', () => {
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
   const qfq = buildSubjectDepthAnalysis(db, 'Química e Físico-Química');
-  assert.equal(qfq.total, 89);
+  assert.equal(qfq.total, 100);
   assert.equal(
     qfq.rows.reduce((s, r) => s + r.total, 0),
-    89
+    100
   );
 
   const organic = buildSubjectDepthAnalysis(
@@ -347,14 +356,14 @@ test('subject depth decomposes Química e Físico-Química (89q) and Química Or
   assert.ok(organic.rows.some((r) => r.subtema === 'Hidrocarbonetos'));
 });
 
-test('reasoning breakdown partitions all 270 questions into 7 types and honors overrides', () => {
+test('reasoning breakdown partitions all 310 questions into 7 types and honors overrides', () => {
   const db = buildUnifiedDatabase(paretoCsv, principalCsv);
   const breakdown = buildReasoningBreakdown(db);
 
   assert.equal(breakdown.length, 7);
   assert.equal(
     breakdown.reduce((s, r) => s + r.total, 0),
-    270
+    310
   );
 
   const sampleId = db[0].id;
@@ -600,6 +609,7 @@ test('buildTopicExamHeatmap builds chronological exam columns and topic rows wit
     'Petrobras 2023.2',
     'Transpetro 2023.1',
     'ANSA 2026',
+    'Transpetro 2026.3',
   ]);
   assert.equal(heatmap.rows.length, 10);
   assert.ok(heatmap.maxCellCount > 0);
@@ -616,11 +626,11 @@ test('buildTopicExamHeatmap builds chronological exam columns and topic rows wit
   assert.equal(emptyHeatmap.maxCellCount, 0);
 });
 
-test('enrichDatabaseWithAnswerBank preserves all CSV correlations while integrating 270 answer keys, statements, and caveats', () => {
+test('enrichDatabaseWithAnswerBank preserves all CSV correlations while integrating all 310 answer keys, statements, and caveats', () => {
   const base = buildUnifiedDatabase(paretoCsv, principalCsv);
   const enriched = enrichDatabaseWithAnswerBank(base, bankJson, correlacaoJson);
 
-  assert.equal(enriched.length, 270);
+  assert.equal(enriched.length, 310);
 
   // Preserve original Pareto distribution & IDs identically
   const basePareto = calculatePareto(base).map((r) => [r.grupo, r.frequencia]);
@@ -637,11 +647,13 @@ test('enrichDatabaseWithAnswerBank preserves all CSV correlations while integrat
     assert.ok(enriched[i].appLookupKey, `Missing appLookupKey on ${enriched[i].id}`);
   }
 
-  // Exactly 265 valid answer keys + 5 annulled items
+  // Exactly 305 valid answer keys + 5 annulled items + 0 pending items
   const annulled = enriched.filter((q) => q.isAnnulled);
-  const valid = enriched.filter((q) => !q.isAnnulled);
+  const pending = enriched.filter((q) => q.answerKeyStatus === 'pending');
+  const valid = enriched.filter((q) => !q.isAnnulled && q.answerKeyStatus !== 'pending');
   assert.equal(annulled.length, 5);
-  assert.equal(valid.length, 265);
+  assert.equal(pending.length, 0);
+  assert.equal(valid.length, 305);
   for (const aq of annulled) {
     assert.equal(aq.correctAnswer, 'ANULADA');
     assert.equal(aq.correctOptionLabel, null);
@@ -695,24 +707,24 @@ test('enrichDatabaseWithAnswerBank preserves all CSV correlations while integrat
   assert.ok(sim.every((q) => !q.isAnnulled));
 });
 
-test('mergeSpecificQuestionsDatabase integrates 270 specific questions, WebP images, reduced PDFs, and key-only lookups without basic subjects', () => {
+test('mergeSpecificQuestionsDatabase integrates 310 specific questions, WebP images, reduced PDFs, and key-only lookups without basic subjects', () => {
   const base = buildUnifiedDatabase(paretoCsv, principalCsv);
   const enriched = enrichDatabaseWithAnswerBank(base, bankJson, correlacaoJson);
   const merged = mergeSpecificQuestionsDatabase(enriched, specificJson, provasJson);
 
-  assert.equal(merged.length, 270);
+  assert.equal(merged.length, 310);
 
   // Unique question_id and app_lookup_key
   const qIds = new Set(merged.map((q) => q.questionId));
   const lookupKeys = new Set(merged.map((q) => q.appLookupKey));
-  assert.equal(qIds.size, 270);
-  assert.equal(lookupKeys.size, 270);
+  assert.equal(qIds.size, 310);
+  assert.equal(lookupKeys.size, 310);
 
-  // Exact exam count validation (40 + 60 + 60 + 40 + 70 = 270) and basic subjects excluded
+  // Exact exam count validation (40 + 60 + 60 + 40 + 70 + 40 = 310) and basic subjects excluded
   const validation = buildExamCountValidation(provasJson, merged);
-  assert.equal(validation.isComplete270, true);
+  assert.equal(validation.isCompleteDatabase, true);
   assert.equal(validation.allBasicExcluded, true);
-  assert.equal(validation.totalActual, 270);
+  assert.equal(validation.totalActual, 310);
   assert.deepEqual(
     validation.exams.map((e) => [e.examId, e.actualCount]),
     [
@@ -721,6 +733,7 @@ test('mergeSpecificQuestionsDatabase integrates 270 specific questions, WebP ima
       ['PETROBRAS_2023_2_OPERACAO', 60],
       ['TRANSPETRO_2023_1_DUTOS_TERMINAIS', 40],
       ['ANSA_2026_OPERACAO', 70],
+      ['TRANSPETRO_2026_3_DUTOS_TERMINAIS', 40],
     ]
   );
 
@@ -756,6 +769,30 @@ test('mergeSpecificQuestionsDatabase integrates 270 specific questions, WebP ima
   assert.ok(tp23q21.referenceMaterialPath?.endsWith('tabela_periodica_apoio.pdf'));
   assert.equal(tp23q21.alternatives?.length, 5);
 
+  const tp26q21 = resolveQuestionByKey(merged, 'TRANSPETRO_2026_3_DUTOS_TERMINAIS:21');
+  assert.ok(tp26q21);
+  assert.equal(tp26q21.specificPdfPage, 1);
+  assert.equal(tp26q21.sourcePdfPageOriginal, 7);
+  assert.equal(tp26q21.answerKeyStatus, 'official_final');
+  assert.equal(tp26q21.correctOptionLabel, 'D');
+  assert.equal(tp26q21.isAnnulled, false);
+  assert.ok(tp26q21.referenceMaterialPath?.endsWith('TRANSPETRO_2026_3_DUTOS_TERMINAIS_tabela_periodica_apoio.pdf'));
+  assert.ok(
+    fs.existsSync(path.resolve('public', tp26q21.referenceMaterialPath!.replace(/^\//, '')))
+  );
+
+  const tp26q44 = resolveQuestionByKey(merged, 'TRANSPETRO_2026_3_DUTOS_TERMINAIS:44');
+  const tp26q60 = resolveQuestionByKey(merged, 'TRANSPETRO_2026_3_DUTOS_TERMINAIS:60');
+  assert.equal(tp26q44?.correctOptionLabel, 'B');
+  assert.equal(tp26q60?.correctOptionLabel, 'D');
+
+  const tp26q40 = resolveQuestionByKey(merged, 'TRANSPETRO_2026_3_DUTOS_TERMINAIS:40');
+  const tp26q41 = resolveQuestionByKey(merged, 'TRANSPETRO_2026_3_DUTOS_TERMINAIS:41');
+  assert.ok(tp26q40 && tp26q41);
+  assert.ok((tp26q40.contextText || '').includes('questões de nºs 40 e 41'));
+  assert.equal(tp26q40.contextText, tp26q41.contextText);
+  assert.equal(tp26q40.showContextFirst, true);
+
   const ansa100 = resolveQuestionByKey(merged, 'ANSA_2026_OPERACAO:100');
   assert.ok(ansa100);
   assert.equal(ansa100.specificPdfPage, 5);
@@ -775,8 +812,8 @@ test('mergeSpecificQuestionsDatabase integrates 270 specific questions, WebP ima
     tema: 'Todas',
     questaoNumero: '41',
   });
-  assert.equal(q41Matches.length, 5);
-  assert.equal(new Set(q41Matches.map((q) => q.appLookupKey)).size, 5);
+  assert.equal(q41Matches.length, 6);
+  assert.equal(new Set(q41Matches.map((q) => q.appLookupKey)).size, 6);
 });
 
 test('Desempenho Individual counts exclusively original_bank acertos/erros and clears to zero when reset', () => {
@@ -874,7 +911,7 @@ test('Desempenho Individual counts exclusively original_bank acertos/erros and c
   assert.equal(emptySummary.taxaAcertoGeral, 0);
 });
 
-test('Full 270-question database audit: zero PUA/control glyphs, clean equations, complete 5 alternatives, and no trailing CEBRASPE context leaks', () => {
+test('Full 310-question database audit: zero PUA/control glyphs, clean equations, complete 5 alternatives, and no trailing CEBRASPE context leaks', () => {
   const specificJson = JSON.parse(
     fs.readFileSync(path.resolve('public/data/questoes_especificas.min.json'), 'utf8')
   );
@@ -888,7 +925,7 @@ test('Full 270-question database audit: zero PUA/control glyphs, clean equations
   );
 
   const specificQuestions = merged.filter((q) => Boolean(q.appLookupKey));
-  assert.equal(specificQuestions.length, 270);
+  assert.equal(specificQuestions.length, 310);
 
   const badCharRe = /[\uE000-\uF8FF\uFFFD\uFB00-\uFB06\x00-\x08\x0B\x0C\x0E-\x1F]/;
 

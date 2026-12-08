@@ -265,7 +265,7 @@ export const QuestionEngineeringView: React.FC<QuestionEngineeringViewProps> = (
             <span className="font-semibold text-[var(--brand-primary-ink)]">
               Base integrada com enunciados e gabaritos:{' '}
             </span>
-            todas as 270 questões já estão enriquecidas com enunciados extraídos, alternativas (A–E ou julgamento CEBRASPE) e status do gabarito (definitivo, alterado pós-recurso, preliminar ou anulada). Abra qualquer item no{' '}
+            todas as {questions.length} questões já estão enriquecidas com enunciados extraídos, alternativas (A–E ou julgamento CEBRASPE) e status do gabarito (definitivo, alterado pós-recurso, preliminar, pendente ou anulada). Abra qualquer item no{' '}
             <button
               type="button"
               onClick={() => setSubTab('disseccao')}

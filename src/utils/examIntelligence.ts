@@ -476,6 +476,7 @@ const EXAM_NAME_TO_ID_FALLBACK: Record<string, string> = {
   'Petrobras 2023.2 — Ênfase 8: Operação': 'PETROBRAS_2023_2_OPERACAO',
   'Transpetro 2023.1 — Ênfase 2: Dutos e Terminais': 'TRANSPETRO_2023_1_DUTOS_TERMINAIS',
   'ANSA 2026 — Ênfase 22: Operação': 'ANSA_2026_OPERACAO',
+  'Transpetro 2026.3 — Ênfase 4: Dutos e Terminais': 'TRANSPETRO_2026_3_DUTOS_TERMINAIS',
 };
 
 function mapRawAnswerKey(
@@ -564,7 +565,7 @@ export function enrichDatabaseWithAnswerBank(
     const isAnnulled =
       status === 'annulled' ||
       rawCorrectAnswer === 'ANULADA' ||
-      rawAnswerKey?.value === null;
+      (status !== 'pending' && rawAnswerKey?.value === null);
 
     const pdfPageCorrected = Boolean(
       bankItem?.page_number_corrected ?? linkItem?.page_number_corrected
@@ -597,8 +598,12 @@ export function enrichDatabaseWithAnswerBank(
       answerKey: mapRawAnswerKey(rawAnswerKey) ?? rec.answerKey,
       answerKeyStatus: status ?? rec.answerKeyStatus,
       isAnnulled,
-      // Do NOT assign an alternative or valid judgment when annulled
-      correctAnswer: isAnnulled ? 'ANULADA' : (rawCorrectAnswer ?? rec.correctAnswer),
+      // Do NOT assign an alternative or valid judgment when annulled or pending
+      correctAnswer: isAnnulled
+        ? 'ANULADA'
+        : rawCorrectAnswer !== undefined
+          ? rawCorrectAnswer
+          : rec.correctAnswer,
       correctOptionLabel: isAnnulled
         ? null
         : (bankItem?.correct_option_label ?? linkItem?.correct_option_label ?? null),
@@ -711,7 +716,9 @@ export function mergeSpecificQuestionsDatabase(
     const rawCorrect =
       spec.correct_answer !== undefined ? spec.correct_answer : rec.correctAnswer;
     const isAnnulled =
-      status === 'annulled' || rawCorrect === 'ANULADA' || rawAk?.value === null;
+      status === 'annulled' ||
+      rawCorrect === 'ANULADA' ||
+      (status !== 'pending' && rawAk?.value === null);
 
     const origPage = spec.source_pdf_page_original ?? spec.pdf_page ?? rec.paginaPdf;
 
@@ -755,14 +762,19 @@ export function mergeSpecificQuestionsDatabase(
       sourcePdfPageOriginal: origPage,
       paginaPdf: origPage > 0 ? origPage : rec.paginaPdf,
       referenceMaterialPath:
-        spec.exam_id === 'TRANSPETRO_2023_1_DUTOS_TERMINAIS'
-          ? '/reference_materials/TRANSPETRO_2023_1_DUTOS_TERMINAIS_tabela_periodica_apoio.pdf'
+        spec.exam_id === 'TRANSPETRO_2023_1_DUTOS_TERMINAIS' ||
+        spec.exam_id === 'TRANSPETRO_2026_3_DUTOS_TERMINAIS'
+          ? `/reference_materials/${spec.exam_id}_tabela_periodica_apoio.pdf`
           : rec.referenceMaterialPath,
       basicSubjectsExcluded: spec.basic_subjects_excluded ?? true,
       answerKey: mapRawAnswerKey(rawAk) ?? rec.answerKey,
       answerKeyStatus: status,
       isAnnulled,
-      correctAnswer: isAnnulled ? 'ANULADA' : (rawCorrect ?? rec.correctAnswer),
+      correctAnswer: isAnnulled
+        ? 'ANULADA'
+        : rawCorrect !== undefined
+          ? rawCorrect
+          : rec.correctAnswer,
       correctOptionLabel: isAnnulled
         ? null
         : (spec.correct_option_label ?? rec.correctOptionLabel ?? null),
@@ -799,7 +811,7 @@ export interface ExamPackageValidationSummary {
   exams: ExamCountValidationRow[];
   totalExpected: number;
   totalActual: number;
-  isComplete270: boolean;
+  isCompleteDatabase: boolean;
   allBasicExcluded: boolean;
 }
 
@@ -841,10 +853,10 @@ export function buildExamCountValidation(
     exams: rows,
     totalExpected,
     totalActual,
-    isComplete270:
-      totalActual === 270 &&
-      totalExpected === 270 &&
-      rows.length === 5 &&
+    isCompleteDatabase:
+      totalActual === 310 &&
+      totalExpected === 310 &&
+      rows.length === 6 &&
       rows.every((r) => r.matchesCount),
     allBasicExcluded: rows.length > 0 && rows.every((r) => r.basicExcludedValid),
   };
@@ -982,7 +994,10 @@ export function getQuestionAnswerKeyInfo(q: QuestionRecord): QuestionAnswerKeyIn
   let statusBadgeLabel = 'Sem gabarito vinculado';
   let statusTone: QuestionAnswerKeyInfo['statusTone'] = 'none';
 
-  if (status === 'official_preliminary') {
+  if (status === 'pending' && !expectedChoiceValue) {
+    statusBadgeLabel = 'Gabarito não incluído (pendente)';
+    statusTone = 'none';
+  } else if (status === 'official_preliminary') {
     statusBadgeLabel = 'Gabarito oficial preliminar';
     statusTone = 'preliminary';
   } else if (status === 'official_final_adjusted') {
@@ -1480,6 +1495,7 @@ const CANONICAL_CHRONOLOGY: Record<string, number> = {
   'Petrobras 2023.2': 3,
   'Transpetro 2023.1': 4,
   'ANSA 2026': 5,
+  'Transpetro 2026.3': 6,
 };
 
 export function sortExamsChronologically(exams: ExamSummary[]): ExamSummary[] {

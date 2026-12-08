@@ -39,7 +39,8 @@ export type AnswerKeyStatus =
   | 'official_adjusted'
   | 'official_final_adjusted'
   | 'official_preliminary'
-  | 'annulled';
+  | 'annulled'
+  | 'pending';
 
 export interface QuestionAlternative {
   label: string;

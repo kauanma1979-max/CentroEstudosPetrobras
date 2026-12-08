@@ -11,7 +11,7 @@ const LEVELS: { id: RankingLevel; label: string; desc: string }[] = [
   {
     id: 'grupo',
     label: 'Por grupo consolidado',
-    desc: 'Agrupamento macro das 270+ questões para visão de prioridade estratégica.',
+    desc: 'Agrupamento macro de todas as questões da base para visão de prioridade estratégica.',
   },
   {
     id: 'area',

@@ -241,10 +241,13 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
         annulledChecked++;
         continue;
       }
+      if (!ak.expectedChoiceValue) {
+        continue;
+      }
       const picked = gradedChoices[k] || selectedAnswers[k];
       if (!picked) continue;
       answered++;
-      if (ak.expectedChoiceValue && isAnswerMatchingGabarito(picked, ak.expectedChoiceValue, q)) {
+      if (isAnswerMatchingGabarito(picked, ak.expectedChoiceValue, q)) {
         acertos++;
       } else {
         erros++;
@@ -396,10 +399,10 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
               Cadernos Originais de Conhecimentos Específicos ({examValidation.totalActual} questões em {examValidation.exams.length} provas)
             </div>
             <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-              {examValidation.isComplete270 && examValidation.allBasicExcluded ? (
+              {examValidation.isCompleteDatabase && examValidation.allBasicExcluded ? (
                 <span className="inline-flex items-center gap-1 font-medium text-[var(--status-success)]">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  Integridade validada: 270 específicas · Básicas excluídas
+                  Integridade validada: {examValidation.totalActual} específicas · Básicas excluídas
                 </span>
               ) : (
                 <span className="font-mono tabular-nums">
@@ -409,10 +412,11 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
             {examValidation.exams.map((ex) => {
               const isSelected = filters.prova === ex.examName;
               const isPrelim = ex.answerKeyStatus === 'official_preliminary';
+              const isPending = ex.answerKeyStatus === 'pending';
               return (
                 <button
                   key={ex.examId}
@@ -448,10 +452,12 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
                       className={
                         isPrelim
                           ? 'font-semibold text-[var(--status-warning)]'
-                          : 'text-[var(--text-muted)]'
+                          : isPending
+                            ? 'font-semibold text-[var(--text-secondary)]'
+                            : 'text-[var(--text-muted)]'
                       }
                     >
-                      {isPrelim ? 'Preliminar' : 'Oficial'}
+                      {isPrelim ? 'Preliminar' : isPending ? 'Pendente' : 'Oficial'}
                     </span>
                   </div>
                 </button>
@@ -505,7 +511,9 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
               onChange={(e) => updateFilter('prova', e.target.value)}
               className="ui-select mt-1 text-xs"
             >
-              <option value="Todas">Todas as provas (5)</option>
+              <option value="Todas">
+                Todas as provas ({examValidation.exams.length || filterOptions.provas.length})
+              </option>
               {filterOptions.provas.map((p) => (
                 <option key={p} value={p}>
                   {p}
@@ -732,6 +740,8 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
                               Erro ({picked})
                             </span>
                           )
+                        ) : !ak.hasOfficialKey ? (
+                          <span className="text-[var(--text-secondary)]">Sem gabarito</span>
                         ) : (
                           <span className="text-[var(--text-secondary)]">Corrigida</span>
                         )
@@ -932,6 +942,7 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
                         const isWrongPicked =
                           isActiveRevealed &&
                           !activeKeyInfo.isAnnulled &&
+                          Boolean(activeKeyInfo.expectedChoiceValue) &&
                           isPicked &&
                           !isExpected;
 
@@ -969,6 +980,7 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
                         const isWrongPicked =
                           isActiveRevealed &&
                           !activeKeyInfo.isAnnulled &&
+                          Boolean(activeKeyInfo.expectedChoiceValue) &&
                           isPicked &&
                           !isExpected;
 
@@ -1084,9 +1096,11 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
                     className={`mt-4 rounded-lg border p-4 text-xs ${
                       activeKeyInfo.isAnnulled
                         ? 'border-[var(--status-error-border)] bg-[var(--status-error-bg)]'
-                        : activeKeyInfo.isPreliminary
-                          ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]'
-                          : 'border-[var(--status-success-border)] bg-[var(--status-success-bg)]'
+                        : !activeKeyInfo.hasOfficialKey
+                          ? 'border-[var(--status-info-border)] bg-[var(--status-info-bg)]'
+                          : activeKeyInfo.isPreliminary
+                            ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]'
+                            : 'border-[var(--status-success-border)] bg-[var(--status-success-bg)]'
                     }`}
                   >
                     {activeKeyInfo.isAnnulled ? (
@@ -1102,6 +1116,22 @@ export const OriginalQuestionsBankView: React.FC<OriginalQuestionsBankViewProps>
                         </div>
                         <p className="text-[var(--text-secondary)]">
                           Esta questão foi oficialmente anulada pela banca e não é contabilizada como acerto nem como erro no desempenho.
+                        </p>
+                      </div>
+                    ) : !activeKeyInfo.hasOfficialKey ? (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[var(--brand-primary-ink)]">
+                            Gabarito pendente — não incluído na base
+                          </span>
+                          <span className="rounded border border-current/20 bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)]">
+                            {activeQuestion.answerKey?.statusLabel || activeKeyInfo.statusBadgeLabel}
+                          </span>
+                        </div>
+                        <p className="text-[var(--text-secondary)]">
+                          {currentChoice
+                            ? `Você marcou ${currentChoice}. O caderno de gabarito desta prova não foi anexado, portanto esta questão não é contabilizada como acerto nem erro.`
+                            : 'O caderno de gabarito oficial desta prova ainda não foi anexado ao banco.'}
                         </p>
                       </div>
                     ) : (

@@ -114,7 +114,7 @@ export const OverviewParetoView: React.FC<OverviewParetoViewProps> = ({
               className="ui-btn-secondary"
             >
               <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-              Restaurar base original (270)
+              Restaurar base original (310)
             </button>
           )}
           <button

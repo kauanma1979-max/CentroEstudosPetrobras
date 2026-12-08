@@ -1,0 +1,1095 @@
+PROJETO: CENTRAL DE PROVAS PETROBRAS
+
+IMPLEMENTAÇÃO DA NOVA ABA: SIMULADOS
+
+Site oficial do projeto: https://centroestudospetrobras-mu.vercel.app/
+
+1. MISSÃO
+
+Quero implementar uma nova funcionalidade na plataforma existente chamada SIMULADOS.
+
+A Central de Provas já possui provas e questões cadastradas. A nova funcionalidade deverá aproveitar esse acervo para transformar cada prova cadastrada em um simulado individual, permitindo que o usuário realize uma prova em condições semelhantes às de um concurso real.
+
+O sistema deverá:
+
+1. Identificar automaticamente todas as provas cadastradas.
+2. Permitir selecionar uma prova específica.
+3. Extrair exclusivamente as questões de Conhecimentos Específicos daquela prova.
+4. Manter a ordem original das questões.
+5. Preservar integralmente enunciados, alternativas, imagens, tabelas, gráficos e referências.
+6. Permitir que o usuário marque suas respostas.
+7. Não revelar acertos, erros ou gabaritos durante a realização.
+8. Corrigir todas as questões somente após a finalização.
+9. Apresentar um relatório completo de desempenho.
+10. Listar as questões erradas e os assuntos que precisam ser revisados.
+
+O resultado deve ser uma experiência de prova real, não um simples questionário com correção imediata.
+
+---
+
+2. PRIMEIRA ETAPA: AUDITORIA DA CENTRAL DE PROVAS
+
+Antes de escrever qualquer código, faça uma análise completa do projeto atual.
+
+Não presuma que a plataforma utiliza uma determinada estrutura de dados. Descubra como ela realmente funciona.
+
+Investigue:
+
+2.1. Estrutura das provas
+
+Identifique:
+
+- Onde as provas são cadastradas.
+- Como cada prova recebe seu identificador.
+- Como são armazenados nome, banca, concurso, cargo, ênfase e ano.
+- Como as questões são vinculadas a cada prova.
+- Como o sistema identifica a disciplina de cada questão.
+- Como são armazenadas as numerações originais.
+- Como são armazenados os enunciados e as alternativas.
+- Como são armazenados os gabaritos.
+- Como são armazenadas as imagens, tabelas, gráficos e fórmulas.
+- Como são armazenadas as fontes e referências.
+
+2.2. Estrutura das questões
+
+Verifique se cada questão possui campos equivalentes a:
+
+- ID único.
+- ID da prova.
+- Número original.
+- Disciplina.
+- Assunto.
+- Subassunto.
+- Enunciado.
+- Alternativas.
+- Gabarito.
+- Comentário ou resolução.
+- Referência.
+- Imagem ou arquivo relacionado.
+- Status de validação.
+
+Utilize os nomes e estruturas que já existem no projeto. Os campos acima são uma lista de informações a localizar, não uma exigência para substituir o modelo atual.
+
+2.3. Interface e navegação
+
+Identifique:
+
+- Como funciona o menu principal.
+- Como as abas são organizadas.
+- Quais componentes visuais são reutilizáveis.
+- Como funciona a navegação entre telas.
+- Como são apresentados os cards de provas.
+- Como são apresentadas as questões.
+- Como o usuário interage com as alternativas.
+- Como funciona a responsividade no celular.
+
+2.4. Persistência
+
+Identifique exatamente onde e como os dados são armazenados.
+
+Verifique se a aplicação utiliza banco de dados, arquivos JSON, localStorage, Firebase ou outro mecanismo.
+
+Descubra também como o sistema preserva os cadastros existentes.
+
+Não criar outro banco de questões. Não duplicar provas. Não alterar a estrutura de armazenamento original sem necessidade comprovada.
+
+Ao terminar a auditoria, apresente um resumo técnico da arquitetura encontrada e a proposta de implementação.
+
+Depois, prossiga com a implementação, preservando a estrutura existente.
+
+---
+
+3. NOVA ABA NO MENU PRINCIPAL
+
+Adicionar uma nova opção ao menu:
+
+SIMULADOS
+
+A nova aba deverá seguir o mesmo padrão visual e estrutural das demais seções da Central de Provas.
+
+Não criar outro site, outro painel ou outra aplicação independente.
+
+Não alterar a identidade visual da plataforma.
+
+A nova aba deve ser integrada à navegação atual.
+
+Tela inicial da aba SIMULADOS
+
+Apresentar um cabeçalho:
+
+SIMULADOS — CENTRAL DE PROVAS
+
+Descrição:
+
+"Realize provas anteriores de Conhecimentos Específicos em condições semelhantes às de um concurso real. Responda todas as questões e confira seu desempenho somente ao finalizar."
+
+Abaixo, exibir as provas disponíveis.
+
+---
+
+4. CARREGAMENTO AUTOMÁTICO DAS PROVAS
+
+A aba deverá buscar dinamicamente todas as provas cadastradas na Central de Provas.
+
+Não criar uma relação manual de provas no código.
+
+Não limitar a funcionalidade às provas que existem atualmente.
+
+Quando uma nova prova for cadastrada, ela deverá aparecer automaticamente na listagem, sem necessidade de alterar o código da aba SIMULADOS.
+
+Card individual de cada prova
+
+Cada prova deverá possuir um card contendo, quando esses dados estiverem disponíveis:
+
+- Nome da prova.
+- Banca examinadora.
+- Ano.
+- Concurso.
+- Cargo ou ênfase.
+- Quantidade de questões específicas.
+- Situação do simulado.
+- Última tentativa.
+- Melhor aproveitamento, quando houver histórico.
+
+Exemplo ilustrativo:
+
+CESGRANRIO — PROVA 14
+
+Conhecimentos Específicos
+
+40 questões disponíveis
+
+Situação: Não iniciado
+
+[ INICIAR SIMULADO ]
+
+Os dados deverão ser obtidos dos cadastros reais.
+
+Não utilizar informações fictícias nos cards.
+
+Situações possíveis
+
+- Não iniciado.
+- Em andamento.
+- Concluído.
+- Disponível para nova tentativa.
+- Pendente de validação do gabarito.
+
+Permitir realizar novamente uma prova já concluída, sem apagar as tentativas anteriores.
+
+---
+
+5. SELEÇÃO EXCLUSIVA DE CONHECIMENTOS ESPECÍFICOS
+
+Esta regra é obrigatória.
+
+O simulado deverá utilizar exclusivamente as questões classificadas como Conhecimentos Específicos na respectiva prova.
+
+Excluir as disciplinas de conhecimentos básicos, tais como:
+
+- Língua Portuguesa.
+- Matemática.
+- Informática, quando pertencente ao bloco básico.
+- Conhecimentos gerais.
+- Outras disciplinas básicas previstas naquela prova.
+
+A classificação deve respeitar a estrutura original de cada prova.
+
+Não classificar questões somente por palavras encontradas no enunciado.
+
+Não presumir que uma questão de Física, Química ou Matemática seja básica ou específica apenas pelo nome da disciplina. A classificação deve vir do cadastro e da organização original da prova.
+
+Se o cadastro não permitir identificar com segurança se uma questão pertence ao bloco específico, sinalizar a pendência e não incluí-la automaticamente.
+
+Regra de quantidade
+
+A quantidade de questões do simulado deve corresponder exatamente ao número de questões específicas existentes naquela prova.
+
+Não completar a prova com questões de outras provas.
+
+Não criar questões para preencher lacunas.
+
+Não excluir questões válidas por conveniência.
+
+---
+
+6. PRESERVAÇÃO ABSOLUTA DA PROVA ORIGINAL
+
+O simulado deverá preservar a identidade da prova de origem.
+
+Para cada questão, manter:
+
+- Número original.
+- Enunciado integral.
+- Alternativas originais.
+- Ordem original das alternativas.
+- Imagens.
+- Tabelas.
+- Gráficos.
+- Fórmulas.
+- Unidades de medida.
+- Símbolos matemáticos.
+- Referências.
+- Identificação da prova de origem.
+
+Não resumir enunciados.
+
+Não corrigir a redação original automaticamente.
+
+Não modificar a linguagem da banca.
+
+Não substituir alternativas.
+
+Não reorganizar questões por disciplina.
+
+Não embaralhar questões.
+
+Não embaralhar alternativas.
+
+Não misturar questões de provas diferentes.
+
+A prova deve aparecer na mesma sequência em que foi originalmente aplicada.
+
+Se uma prova tiver questões numeradas de 21 a 60, por exemplo, o simulado deverá manter essa numeração, mesmo que apresente somente as questões específicas.
+
+Não renumerar artificialmente de 1 a 40.
+
+Caso a interface utilize um contador de progresso, apresentar os dois números:
+
+- Número original: Questão 21.
+- Progresso do simulado: Questão 1 de 40.
+
+Assim, o usuário identifica a questão original e também sabe em qual posição está no simulado.
+
+---
+
+7. EXPERIÊNCIA DE REALIZAÇÃO DO SIMULADO
+
+Ao clicar em INICIAR SIMULADO, abrir uma tela própria de realização da prova.
+
+A interface deverá priorizar a leitura, a concentração e a facilidade de navegação.
+
+Cabeçalho do simulado
+
+Apresentar:
+
+- Nome da prova.
+- Banca.
+- Concurso ou ênfase.
+- Disciplina ou bloco: Conhecimentos Específicos.
+- Total de questões.
+- Progresso da resolução.
+
+Exemplo:
+
+SIMULADO — CESGRANRIO PROVA 14
+
+Conhecimentos Específicos
+
+Questão original: 21
+
+Progresso: 1 de 40
+
+Apresentação da questão
+
+Exibir:
+
+1. Numeração original.
+2. Enunciado completo.
+3. Imagem ou material visual original, quando existir.
+4. Alternativas disponíveis.
+5. Campo para selecionar a resposta.
+
+As alternativas devem respeitar a quantidade e a identificação originais.
+
+Se a questão possuir cinco alternativas, mostrar A, B, C, D e E.
+
+Se possuir quatro ou outra quantidade, preservar exatamente a estrutura cadastrada.
+
+Não criar alternativas adicionais.
+
+Seleção de resposta
+
+O usuário deverá conseguir marcar uma alternativa.
+
+A alternativa selecionada deve receber apenas um destaque visual neutro, indicando sua escolha.
+
+Permitir trocar a alternativa quantas vezes quiser antes da finalização.
+
+Salvar a resposta selecionada para que ela não seja perdida ao navegar entre questões.
+
+---
+
+8. REGRA DE SIGILO: NÃO MOSTRAR RESULTADOS DURANTE A PROVA
+
+Esta é uma regra inegociável.
+
+Durante a realização do simulado, o sistema não poderá revelar:
+
+- Qual alternativa está correta.
+- Qual alternativa está errada.
+- Se o usuário acertou.
+- Se o usuário errou.
+- O gabarito.
+- Comentários da questão.
+- Resolução.
+- Explicações.
+- Percentual de acertos.
+- Desempenho por disciplina.
+
+Não utilizar cores que indiquem acerto ou erro.
+
+Não mostrar mensagens como "Muito bem", "Resposta incorreta" ou semelhantes.
+
+Não exibir o gabarito ao selecionar uma alternativa.
+
+Não fazer correção individual.
+
+O usuário deverá ter a sensação de estar realizando uma prova oficial.
+
+A única informação visual permitida sobre a resposta será que determinada alternativa foi selecionada.
+
+A correção deverá acontecer somente depois da finalização do simulado.
+
+---
+
+9. NAVEGAÇÃO ENTRE AS QUESTÕES
+
+Criar navegação simples e eficiente.
+
+Disponibilizar:
+
+- Botão ANTERIOR.
+- Botão PRÓXIMA.
+- Indicador de questão atual.
+- Painel de numeração das questões.
+- Identificação das questões respondidas.
+- Identificação das questões não respondidas.
+
+O painel de questões deverá permitir clicar diretamente em qualquer número e abrir aquela questão.
+
+Identificação visual
+
+Utilizar estados neutros:
+
+- Não respondida.
+- Respondida.
+- Questão atual.
+
+Não utilizar cores de certo ou errado durante a realização.
+
+O sistema deve manter as respostas mesmo quando o usuário sair de uma questão e retornar posteriormente.
+
+Progresso
+
+Exibir uma barra de progresso com base na quantidade de questões respondidas.
+
+Exemplo:
+
+Respondidas: 25 de 40.
+
+Pendentes: 15.
+
+Esse indicador não deve revelar o desempenho, apenas o preenchimento das respostas.
+
+---
+
+10. SALVAMENTO E CONTINUIDADE DO SIMULADO
+
+A realização do simulado deverá possuir uma identificação própria.
+
+Salvar:
+
+- ID da tentativa.
+- ID da prova.
+- Data e horário de início.
+- Questões pertencentes à tentativa.
+- Respostas selecionadas.
+- Questões ainda não respondidas.
+- Estado da tentativa.
+
+Se o usuário sair da tela acidentalmente, atualizar a página ou retornar posteriormente, permitir continuar o simulado de onde parou, desde que a tentativa ainda esteja em andamento.
+
+Ao abrir novamente a aba, identificar a tentativa em andamento e oferecer:
+
+CONTINUAR SIMULADO
+
+Também permitir abandonar uma tentativa mediante confirmação, sem confundir esse abandono com uma prova corrigida.
+
+Não apagar tentativas anteriores.
+
+Não considerar uma tentativa abandonada como erro ou resultado final.
+
+---
+
+11. FINALIZAÇÃO DO SIMULADO
+
+Disponibilizar um botão de destaque:
+
+FINALIZAR E CORRIGIR
+
+Esse botão deverá permanecer acessível durante a realização, sem atrapalhar a leitura das questões.
+
+Ao clicar, abrir uma tela de confirmação.
+
+Exemplo:
+
+"Você está prestes a finalizar o simulado.
+
+Questões totais: 40
+
+Questões respondidas: 35
+
+Questões não respondidas: 5
+
+Após confirmar, o sistema realizará a correção e apresentará seu desempenho."
+
+Botões:
+
+- VOLTAR AO SIMULADO.
+- CONFIRMAR FINALIZAÇÃO E CORREÇÃO.
+
+A finalização deverá ser definitiva para aquela tentativa.
+
+Após a confirmação, executar a correção de todas as questões em conjunto.
+
+Não permitir que o usuário altere as respostas daquela tentativa depois de corrigida.
+
+Para refazer a prova, deverá iniciar uma nova tentativa.
+
+---
+
+12. MECANISMO DE CORREÇÃO
+
+Depois da confirmação, comparar as respostas do usuário com os gabaritos cadastrados e validados.
+
+Utilizar exclusivamente o gabarito existente na Central de Provas.
+
+Não deduzir gabaritos.
+
+Não utilizar inteligência artificial para inventar respostas corretas.
+
+Não substituir o gabarito cadastrado por uma resposta inferida pelo modelo.
+
+Classificação das questões
+
+Cada questão deverá receber um dos seguintes estados:
+
+- CORRETA.
+- ERRADA.
+- NÃO RESPONDIDA.
+- SEM GABARITO VALIDADO.
+- ANULADA, quando esse status existir no cadastro.
+
+Regras de cálculo
+
+- Questão correta: conta como acerto.
+- Questão errada: conta como erro.
+- Questão não respondida: permanece em branco e não conta como erro.
+- Questão sem gabarito validado: não deve receber correção automática.
+- Questão anulada: deve respeitar a regra de pontuação definida para a prova, sem inventar critérios.
+
+Se houver questão sem gabarito ou com gabarito pendente, informar isso claramente.
+
+Não apresentar como resultado definitivo uma correção incompleta sem indicar a limitação.
+
+Integridade
+
+O sistema deverá registrar qual versão do gabarito foi utilizada naquela tentativa, quando houver controle de versões.
+
+Isso é importante para preservar o histórico caso um gabarito seja corrigido posteriormente.
+
+---
+
+13. RELATÓRIO GERAL DE DESEMPENHO
+
+Após a correção, apresentar uma tela completa com o resultado.
+
+Indicadores principais
+
+- Total de questões.
+- Total respondido.
+- Total correto.
+- Total errado.
+- Total não respondido.
+- Questões sem gabarito validado.
+- Percentual de aproveitamento.
+- Data da realização.
+- Tempo de realização, somente se houver medição confiável.
+
+O percentual deverá ser calculado com base nas questões efetivamente corrigíveis, deixando explícita a quantidade utilizada no cálculo.
+
+Exemplo ilustrativo:
+
+<RESULTADO>40 questões totais
+
+35 respondidas
+
+25 acertos
+
+10 erros
+
+5 não respondidas
+
+Aproveitamento: 71,4% das 35 questões corrigíveis e respondidas.
+
+</RESULTADO>Não utilizar os números do exemplo como dados fixos.
+
+Gráficos
+
+Apresentar gráficos simples e legíveis para:
+
+- Acertos e erros.
+- Desempenho por disciplina.
+- Desempenho por assunto.
+
+Os gráficos deverão refletir os dados reais da tentativa.
+
+Não exibir gráficos vazios ou percentuais inventados.
+
+---
+
+14. ANÁLISE DAS QUESTÕES ERRADAS
+
+Criar uma seção específica:
+
+SUAS QUESTÕES ERRADAS
+
+Essa seção deverá listar todas as questões respondidas incorretamente.
+
+Para cada questão, apresentar:
+
+1. Número original.
+2. Nome da prova.
+3. Disciplina.
+4. Assunto.
+5. Subassunto, quando disponível.
+6. Enunciado original.
+7. Alternativa marcada pelo usuário.
+8. Alternativa correta, conforme gabarito validado.
+9. Comentário ou resolução cadastrada.
+10. Referência original.
+11. Tema que precisa ser revisado.
+
+Exemplo de apresentação
+
+QUESTÃO 32 — HIDRÁULICA
+
+Sua resposta: B
+
+Gabarito: D
+
+Resultado: ERRADA
+
+Assunto: Perdas de carga em tubulações.
+
+Referência: identificação original da questão e da prova.
+
+Comentário: exibir a resolução cadastrada, caso exista.
+
+Se não houver comentário, informar:
+
+"Esta questão ainda não possui comentário ou resolução cadastrada."
+
+Não inventar uma resolução e não atribuí-la à banca.
+
+Questões corretas
+
+Também permitir consultar as questões corretas, com suas respostas, para que o usuário possa revisar posteriormente.
+
+Questões não respondidas
+
+Criar uma seção separada:
+
+QUESTÕES NÃO RESPONDIDAS
+
+Não misturar questões em branco com questões erradas.
+
+---
+
+15. DIAGNÓSTICO DOS TEMAS CORRELATOS
+
+Essa será uma das funcionalidades mais importantes da nova aba.
+
+O objetivo não é apenas mostrar quais questões foram erradas, mas identificar quais conteúdos o usuário precisa revisar.
+
+Para isso, utilizar os metadados das questões e a organização temática já existente na Central de Provas.
+
+Para cada erro, identificar:
+
+- Disciplina.
+- Assunto.
+- Subassunto.
+- Conteúdo relacionado.
+- Outras questões cadastradas sobre o mesmo assunto.
+- Referências de estudo disponíveis na plataforma.
+
+Exemplo ilustrativo
+
+O usuário errou uma questão sobre cavitação em bombas.
+
+O sistema poderá identificar os seguintes temas relacionados, desde que estejam cadastrados ou devidamente relacionados:
+
+- NPSH disponível.
+- NPSH requerido.
+- Pressão de vapor.
+- Altura manométrica.
+- Condições de sucção.
+- Perdas de carga na sucção.
+
+Agrupamento de erros
+
+Se o usuário errar várias questões relacionadas ao mesmo assunto, agrupar os erros.
+
+Exemplo:
+
+HIDRÁULICA — 4 ERROS
+
+- Cavitação.
+- Perda de carga.
+- Bombas centrífugas.
+- Escoamento em tubulações.
+
+Mostrar a quantidade de questões erradas por tema.
+
+Destacar os assuntos com maior concentração de erros.
+
+Temas sem classificação
+
+Se uma questão não possuir assunto ou subassunto cadastrado, não inventar uma classificação.
+
+Mostrar:
+
+"Assunto não classificado — necessita de identificação."
+
+Não criar relações temáticas sem fundamento.
+
+---
+
+16. AÇÕES DE REVISÃO APÓS A CORREÇÃO
+
+Na tela de resultados, disponibilizar ações para o usuário:
+
+REVISAR QUESTÕES ERRADAS
+
+Abre a lista de questões incorretas.
+
+REVISAR QUESTÕES NÃO RESPONDIDAS
+
+Abre as questões que ficaram em branco.
+
+VER TODAS AS QUESTÕES
+
+Permite consultar a prova corrigida integralmente.
+
+ESTUDAR TEMAS COM MAIOR NÚMERO DE ERROS
+
+Apresenta os assuntos que precisam de atenção.
+
+REFazer SIMULADO
+
+Inicia uma nova tentativa da mesma prova, preservando o histórico anterior.
+
+Quando existir conteúdo correspondente em outras áreas da Central de Provas, criar um acesso direto para esse conteúdo.
+
+Não criar materiais duplicados.
+
+---
+
+17. HISTÓRICO E EVOLUÇÃO
+
+Criar uma seção de histórico dentro da aba SIMULADOS.
+
+Cada tentativa deverá ser armazenada separadamente.
+
+Registrar:
+
+- Prova.
+- Identificação da tentativa.
+- Data.
+- Quantidade de questões.
+- Quantidade de acertos.
+- Quantidade de erros.
+- Quantidade de questões em branco.
+- Aproveitamento.
+- Temas com maior número de erros.
+- Situação da tentativa.
+
+Comparação entre tentativas
+
+Quando o usuário realizar a mesma prova mais de uma vez, permitir comparar os resultados.
+
+Apresentar:
+
+- Primeiro resultado.
+- Resultado mais recente.
+- Melhor resultado.
+- Evolução percentual.
+- Assuntos em que houve melhora.
+- Assuntos em que os erros continuam.
+
+Não misturar resultados de provas diferentes.
+
+Não apagar o histórico ao iniciar uma nova tentativa.
+
+---
+
+18. DESEMPENHO POR DISCIPLINA E ASSUNTO
+
+O sistema deverá consolidar o desempenho do usuário dentro da própria Central de Provas.
+
+Exemplo:
+
+Disciplina| Questões| Acertos| Erros
+Química| 10| 7| 3
+Física| 12| 8| 4
+Instrumentação| 8| 5| 3
+Mecânica| 10| 6| 4
+
+Os números são apenas ilustrativos.
+
+A classificação deve respeitar os dados originais.
+
+Permitir clicar em uma disciplina e visualizar:
+
+- Questões realizadas.
+- Questões corretas.
+- Questões erradas.
+- Histórico de tentativas.
+- Assuntos com maior incidência de erros.
+
+Não modificar automaticamente o cadastro original da questão com base no resultado do usuário.
+
+Os resultados devem pertencer ao histórico individual da tentativa.
+
+---
+
+19. REGRAS DE INTERFACE E EXPERIÊNCIA DO USUÁRIO
+
+A nova aba deverá utilizar a identidade visual já existente na Central de Provas.
+
+Antes de implementar, observar cuidadosamente:
+
+- Paleta de cores.
+- Tipografia.
+- Menu.
+- Cabeçalho.
+- Cards.
+- Botões.
+- Ícones.
+- Bordas.
+- Espaçamentos.
+- Componentes de questões.
+- Layout para dispositivos móveis.
+
+Não redesenhar o site inteiro.
+
+Não substituir componentes que já funcionam sem necessidade.
+
+Não criar um layout visualmente desconectado do restante da plataforma.
+
+Durante o simulado
+
+A interface deve ser discreta e funcional.
+
+Priorizar:
+
+- Legibilidade.
+- Organização do enunciado.
+- Facilidade para marcar alternativas.
+- Navegação rápida.
+- Identificação do progresso.
+
+Após o simulado
+
+A interface poderá apresentar mais informações, gráficos, cores de desempenho e comentários.
+
+O visual da correção deve ser claramente diferente da tela de realização, para que não exista risco de revelar respostas antecipadamente.
+
+Responsividade
+
+Testar especialmente em celular:
+
+- Enunciados extensos.
+- Fórmulas.
+- Imagens.
+- Tabelas.
+- Gráficos.
+- Alternativas.
+- Navegação.
+- Painel de questões.
+- Botão de finalização.
+
+Não permitir que o conteúdo fique cortado ou que as alternativas sejam difíceis de selecionar.
+
+---
+
+20. ARQUITETURA E ORGANIZAÇÃO DO CÓDIGO
+
+Implementar a nova funcionalidade de forma modular.
+
+Não concentrar toda a lógica em um único componente.
+
+Reutilizar os componentes existentes quando possível.
+
+Organizar a solução de acordo com os padrões encontrados no projeto.
+
+A implementação deverá separar conceitualmente:
+
+1. Seleção de provas.
+2. Carregamento de questões.
+3. Filtragem de conhecimentos específicos.
+4. Controle da tentativa.
+5. Registro de respostas.
+6. Navegação.
+7. Finalização.
+8. Correção.
+9. Relatório de desempenho.
+10. Histórico.
+11. Análise de temas correlatos.
+
+Criar novos componentes somente quando necessário.
+
+Evitar dependências adicionais sem justificativa.
+
+Não modificar arquivos centrais de forma desnecessária.
+
+Não comprometer a manutenção futura da plataforma.
+
+---
+
+21. INTEGRIDADE E SEGURANÇA DAS INFORMAÇÕES
+
+Regras obrigatórias:
+
+- Não duplicar o banco de provas.
+- Não duplicar questões.
+- Não modificar provas originais.
+- Não alterar gabaritos originais.
+- Não apagar referências.
+- Não alterar a numeração original.
+- Não sobrescrever cadastros.
+- Não perder imagens ou anexos.
+- Não apagar histórico de tentativas.
+- Não inventar dados.
+- Não inventar alternativas.
+- Não inventar gabaritos.
+- Não inventar comentários.
+- Não inventar assuntos correlatos.
+
+A nova aba deverá consultar os dados originais e manter seus próprios registros de tentativas.
+
+Se for necessário adaptar algum modelo de dados, fazer isso com compatibilidade retroativa e preservação dos registros anteriores.
+
+Não executar migrações destrutivas.
+
+---
+
+22. TESTES FUNCIONAIS OBRIGATÓRIOS
+
+Antes de concluir, realizar os seguintes testes.
+
+TESTE A — Provas cadastradas
+
+- A aba identifica todas as provas existentes.
+- Cada prova aparece individualmente.
+- A inclusão de uma nova prova é reconhecida automaticamente.
+- Não existem provas duplicadas.
+
+TESTE B — Filtro de conhecimentos específicos
+
+- Somente questões específicas aparecem.
+- Questões básicas são excluídas.
+- Questões com classificação duvidosa são sinalizadas.
+- A quantidade de questões corresponde ao cadastro original.
+
+TESTE C — Fidelidade
+
+- Enunciados estão integrais.
+- Alternativas estão integrais.
+- Numeração original preservada.
+- Ordem original preservada.
+- Imagens carregam corretamente.
+- Fórmulas e símbolos são exibidos corretamente.
+- Referências permanecem vinculadas.
+
+TESTE D — Resolução
+
+- O usuário consegue selecionar alternativas.
+- É possível trocar uma resposta.
+- A resposta permanece salva ao navegar.
+- Questões respondidas e não respondidas são identificadas.
+- É possível retornar a qualquer questão.
+
+TESTE E — Sigilo do gabarito
+
+- Não existe correção imediata.
+- Não existe feedback de acerto ou erro.
+- Não existe exibição de gabarito.
+- Não existe comentário antecipado.
+- Nenhum indicador revela o desempenho durante a prova.
+
+TESTE F — Finalização
+
+- O sistema informa questões respondidas e pendentes.
+- A confirmação funciona.
+- A correção só acontece depois da confirmação.
+- A tentativa é encerrada corretamente.
+
+TESTE G — Correção
+
+- Todas as questões corrigíveis são avaliadas.
+- Respostas corretas são identificadas.
+- Respostas erradas são identificadas.
+- Questões em branco permanecem separadas.
+- Questões sem gabarito validado não recebem resposta inventada.
+- Questões anuladas respeitam seu status cadastrado.
+
+TESTE H — Relatório
+
+- Percentuais corretos.
+- Estatísticas por disciplina corretas.
+- Estatísticas por assunto corretas.
+- Lista de erros correta.
+- Alternativas selecionadas corretamente identificadas.
+- Gabaritos apresentados conforme cadastro.
+- Referências preservadas.
+
+TESTE I — Histórico
+
+- Tentativas anteriores permanecem armazenadas.
+- Nova tentativa não sobrescreve a anterior.
+- Comparação de resultados funciona.
+- Tentativa interrompida pode ser retomada.
+- Tentativa abandonada não é tratada como corrigida.
+
+TESTE J — Regressão
+
+Verificar se todas as funcionalidades anteriores da Central de Provas continuam funcionando.
+
+Não basta testar apenas a nova aba.
+
+---
+
+23. CRITÉRIOS DE ACEITAÇÃO
+
+A nova aba só poderá ser considerada concluída quando for possível:
+
+1. Entrar na Central de Provas.
+2. Acessar a aba SIMULADOS.
+3. Visualizar todas as provas cadastradas.
+4. Escolher uma prova.
+5. Iniciar o simulado de Conhecimentos Específicos.
+6. Resolver as questões na ordem original.
+7. Marcar e alterar alternativas.
+8. Navegar livremente entre questões.
+9. Não visualizar gabarito ou resultado antecipado.
+10. Finalizar o simulado.
+11. Confirmar a correção.
+12. Visualizar o resultado geral.
+13. Consultar todas as questões erradas.
+14. Identificar os assuntos que precisam ser revisados.
+15. Consultar as referências originais.
+16. Salvar o resultado no histórico.
+17. Iniciar uma nova tentativa sem perder a anterior.
+
+---
+
+24. RELATÓRIO FINAL DA IMPLEMENTAÇÃO
+
+Ao concluir, apresentar um relatório objetivo com:
+
+1. Auditoria
+
+- Estrutura encontrada.
+- Localização dos cadastros.
+- Modelo de dados das provas e questões.
+- Mecanismo de persistência.
+
+2. Implementação
+
+- Arquivos criados.
+- Arquivos alterados.
+- Componentes reutilizados.
+- Componentes novos.
+- Integração da aba com a navegação.
+
+3. Dados
+
+- Quantidade de provas identificadas.
+- Quantidade de questões específicas por prova.
+- Quantidade de questões com gabarito validado.
+- Provas com pendências de classificação ou gabarito.
+
+4. Funcionalidades
+
+- Seleção da prova.
+- Realização.
+- Salvamento.
+- Finalização.
+- Correção.
+- Relatório.
+- Histórico.
+- Temas correlatos.
+
+5. Testes
+
+- Testes funcionais executados.
+- Testes de regressão.
+- Resultado do lint.
+- Resultado do build.
+- Erros encontrados e corrigidos.
+
+6. Pendências
+
+- Informar claramente tudo o que não pôde ser implementado ou validado.
+
+Não afirmar que algo foi testado se não foi efetivamente testado.
+
+Não realizar deploy em produção sem autorização.
+
+---
+
+25. ORDEM DE EXECUÇÃO
+
+Execute nesta ordem:
+
+ETAPA 1 — Auditar a Central de Provas.
+
+ETAPA 2 — Identificar o banco de provas e questões.
+
+ETAPA 3 — Mapear a classificação de Conhecimentos Específicos.
+
+ETAPA 4 — Verificar a integridade dos gabaritos e referências.
+
+ETAPA 5 — Apresentar a proposta técnica de implementação.
+
+ETAPA 6 — Criar a aba SIMULADOS.
+
+ETAPA 7 — Implementar seleção, navegação e registro de respostas.
+
+ETAPA 8 — Implementar finalização e correção conjunta.
+
+ETAPA 9 — Implementar relatório, erros e temas correlatos.
+
+ETAPA 10 — Implementar histórico e retomada de tentativas.
+
+ETAPA 11 — Testar em computador e celular.
+
+ETAPA 12 — Executar lint, build e testes de regressão.
+
+ETAPA 13 — Apresentar o relatório final.
+
+INSTRUÇÃO FINAL
+
+Trabalhe exclusivamente no projeto existente da Central de Provas Petrobras.
+
+Não confundir este projeto com outras plataformas ou sistemas de estudo.
+
+Não utilizar arquitetura, banco de dados, componentes ou funcionalidades de outro projeto como se pertencessem a esta Central de Provas.
+
+O objetivo é acrescentar uma funcionalidade robusta à plataforma atual, mantendo sua identidade visual, seus cadastros, suas referências e todas as funcionalidades existentes.
+
+Prioridade máxima:
+
+FIDELIDADE À PROVA ORIGINAL + EXPERIÊNCIA REAL DE SIMULADO + CORREÇÃO SOMENTE AO FINAL + DIAGNÓSTICO DOS ERROS.

@@ -118,13 +118,12 @@ export const StudyPlannerSimuladoView: React.FC<StudyPlannerSimuladoViewProps> =
     setActiveSimulado(generated);
     const initialDrafts: Record<string, SimuladoDraftAnswer> = {};
     for (const q of generated) {
-      const isCeb = q.banca.toUpperCase().includes('CEBRASPE');
       const ak = getQuestionAnswerKeyInfo(q);
       initialDrafts[q.id] = {
         minhaResposta: '',
         gabarito: ak.isAnnulled
           ? 'ANULADA'
-          : ak.expectedChoiceValue || (isCeb ? 'Certo' : 'A'),
+          : ak.expectedChoiceValue || '',
         status: 'auto',
         confianca: 'media',
         dificuldade: 'media',
@@ -183,7 +182,7 @@ export const StudyPlannerSimuladoView: React.FC<StudyPlannerSimuladoViewProps> =
       } else if (mine && gab) {
         finalStatus = isAnswerMatchingGabarito(mine, gab, q) ? 'acerto' : 'erro';
       } else {
-        finalStatus = d.revisaoNecessaria ? 'revisar' : 'acerto';
+        finalStatus = d.revisaoNecessaria || !gab ? 'revisar' : 'acerto';
       }
 
       return {
@@ -279,7 +278,9 @@ export const StudyPlannerSimuladoView: React.FC<StudyPlannerSimuladoViewProps> =
                 onChange={(e) => setEditalScopeId(e.target.value)}
                 className="ui-select mt-1 max-w-lg font-semibold"
               >
-                <option value="ALL">Todos os editais consolidados (270 questões)</option>
+                <option value="ALL">
+                  Todos os editais consolidados ({questions.length} questões)
+                </option>
                 {editalOptions.map((opt) => (
                   <option key={opt.id} value={opt.id}>
                     {opt.label}
@@ -971,11 +972,14 @@ export const StudyPlannerSimuladoView: React.FC<StudyPlannerSimuladoViewProps> =
                                 {akInfo.isAnnulled ? (
                                   <option value="ANULADA">ANULADA</option>
                                 ) : (
-                                  choices.map((c) => (
-                                    <option key={c} value={c}>
-                                      {c}
-                                    </option>
-                                  ))
+                                  <>
+                                    <option value="">Pendente (sem gabarito)</option>
+                                    {choices.map((c) => (
+                                      <option key={c} value={c}>
+                                        {c}
+                                      </option>
+                                    ))}
+                                  </>
                                 )}
                               </select>
                             ) : (
