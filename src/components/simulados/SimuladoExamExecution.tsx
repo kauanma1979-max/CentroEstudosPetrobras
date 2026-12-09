@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 9744)
+Total output lines: 958
+
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -418,7 +421,7 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
     <div className="space-y-5">
       {/* Focused CBT Command Bar — Strict Secrecy, Explicit Session Controls */}
       <section
-        className="ui-card overflow-hidden"
+        className="ui-card exam-session-toolbar overflow-hidden"
         aria-label="Controles do simulado em execução"
       >
         <div className="flex flex-col gap-4 p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
@@ -469,66 +472,7 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
                   className={`h-3.5 w-3.5 ${
                     isTimerRunning
                       ? 'text-[var(--brand-primary)]'
-                      : 'text-[var(--text-muted)]'
-                  }`}
-                />
-                <span>{formatDurationSeconds(elapsedSeconds)}</span>
-                <span className="hidden text-[10px] font-medium text-[var(--text-muted)] sm:inline">
-                  {isTimerRunning ? '· Ativo' : '· Parado'}
-                </span>
-              </div>
-
-              <div className="mx-1 h-5 w-px bg-[var(--border-strong)]" aria-hidden="true" />
-
-              <button
-                type="button"
-                onClick={handleStartTimer}
-                disabled={isTimerRunning}
-                title="Iniciar / retomar cronômetro do simulado"
-                aria-label="Iniciar simulado"
-                className={`inline-flex min-h-[32px] items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
-                  isTimerRunning
-                    ? 'bg-[var(--brand-primary-soft)] text-[var(--brand-primary-ink)] opacity-75 cursor-default'
-                    : 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-xs)] hover:bg-[var(--brand-primary)] hover:text-white'
-                }`}
-              >
-                <Play className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">Iniciar</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleStopTimer}
-                disabled={!isTimerRunning}
-                title="Parar / pausar cronômetro do simulado"
-                aria-label="Parar simulado"
-                className={`ml-1 inline-flex min-h-[32px] items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
-                  !isTimerRunning
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-muted)] opacity-75 cursor-default'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <Square className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">Parar</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRequestReset}
-                title="Zerar marcações e cronômetro do simulado"
-                aria-label="Zerar simulado"
-                className="ml-1 inline-flex min-h-[32px] items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--status-error)]"
-              >
-                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                <span className="hidden sm:inline">Zerar</span>
-              </button>
-            </div>
-
-            {/* Save Progress Only When Needed */}
-            <button
-              type="button"
-              onClick={handleExplicitSave}
-              title="Salvar o andamento atual para continuar depois"
+                      : 'text-[var(--text-m…744 tokens truncated… atual para continuar depois"
               aria-label="Salvar progresso do simulado"
               className={`ui-btn-secondary ${
                 savedNotice
@@ -554,7 +498,7 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
             <button
               type="button"
               onClick={() => setConfirmFinalizeOpen(true)}
-              className="ui-btn-primary"
+              className="ui-btn-primary exam-finalize-btn"
             >
               <Send className="h-3.5 w-3.5 shrink-0" />
               <span>FINALIZAR E CORRIGIR</span>
@@ -598,7 +542,7 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
             aria-label={`Preenchimento do simulado: ${answeredCount} de ${orderedQuestions.length} questões respondidas`}
           >
             <div
-              className="h-full rounded-full bg-[var(--brand-primary)] transition-all duration-200"
+              className="exam-progress-fill h-full rounded-full transition-all duration-200"
               style={{ width: `${fillPct}%` }}
             />
           </div>
@@ -649,7 +593,7 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
       {/* Main Two-Zone Reading & Navigation Layout */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Reading Canvas */}
-        <article className="ui-card flex flex-col justify-between p-5 sm:p-8 lg:col-span-8">
+        <article className="ui-card exam-reading-canvas flex flex-col justify-between p-5 sm:p-8 lg:col-span-8">
           <div className="max-w-[74ch] space-y-6">
             {/* Clean Question Eyebrow */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3.5">
@@ -818,7 +762,7 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmFinalizeOpen(true)}
-                className="ui-btn-primary w-full"
+                className="ui-btn-primary exam-finalize-btn w-full"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span>FINALIZAR E CORRIGIR</span>
@@ -955,3 +899,4 @@ export const SimuladoExamExecution: React.FC<SimuladoExamExecutionProps> = ({
     </div>
   );
 };
+

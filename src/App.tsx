@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 10126)
+Total output lines: 1119
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
@@ -574,118 +577,7 @@ export default function App() {
         message: `Backup exportado (${totalItems} registro(s)).`,
       });
     } catch {
-      setBackupStatus({
-        type: 'error',
-        message: 'Falha ao gerar o arquivo de backup.',
-      });
-    }
-  };
-
-  const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    try {
-      const rawText = await file.text();
-      const restored = parseAndReconcileBackup(rawText, baseQuestions);
-      setCustomQuestions(restored.data.customQuestions);
-      setStudentAttempts(restored.data.studentAttempts);
-      setPerformanceMap(restored.data.performanceMap);
-      setReasoningOverrides(restored.data.reasoningOverrides);
-      setStudiesMap(restored.data.studiesMap);
-
-      const countRestored =
-        restored.data.customQuestions.length +
-        restored.data.studentAttempts.length +
-        Object.keys(restored.data.performanceMap).length +
-        Object.keys(restored.data.reasoningOverrides).length +
-        Object.keys(restored.data.studiesMap).length;
-
-      setBackupStatus({
-        type: 'ok',
-        message:
-          restored.skippedOrphans > 0
-            ? `Restaurado (${countRestored} item(ns); ${restored.skippedOrphans} órfão(s) ignorados).`
-            : `Backup restaurado (${countRestored} item(ns)).`,
-      });
-    } catch (err) {
-      setBackupStatus({
-        type: 'error',
-        message:
-          err instanceof Error ? err.message : 'Erro ao restaurar backup JSON.',
-      });
-    }
-  };
-
-  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab)!;
-
-  return (
-    <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <a href="#main-content" className="skip-link">
-        Pular para o conteúdo principal
-      </a>
-
-      {/* Mobile Sidebar Backdrop */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-40 bg-slate-900/45 backdrop-blur-[1px] lg:hidden"
-          onClick={() => setMobileMenuOpen(false)}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* Left Sidebar Navigation (Collapsible on Desktop, Drawer on Mobile) */}
-      <aside
-        className={`fixed inset-y-0 left-0 z-40 flex flex-col border-r border-[#1E2E52] bg-[var(--brand-secondary)] text-slate-200 transition-[transform,width] duration-200 lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0 ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        } ${sidebarCollapsed ? 'w-[272px] lg:w-[76px]' : 'w-[272px]'}`}
-        aria-label="Navegação principal"
-      >
-        <div
-          className={`flex h-15 shrink-0 items-center border-b border-white/10 ${
-            sidebarCollapsed ? 'justify-between px-4 lg:justify-center lg:px-2' : 'justify-between px-5'
-          }`}
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary)] font-mono text-xs font-bold text-white shadow-xs"
-              aria-hidden="true"
-            >
-              CP
-            </span>
-            <div className={sidebarCollapsed ? 'lg:hidden' : 'min-w-0'}>
-              <span className="block truncate font-display text-sm font-bold tracking-tight text-white">
-                Central de Provas
-              </span>
-              <span className="block truncate text-[11px] font-medium text-slate-300">
-                Inteligência de Concursos
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(false)}
-            aria-label="Fechar menu de navegação"
-            className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-slate-300 transition-colors hover:bg-white/10 hover:text-white lg:hidden"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-4" aria-label="Módulos de análise">
-          {NAV_GROUPS.map((group) => (
-            <div key={group.id}>
-              <div
-                className={`mb-1.5 px-2.5 text-[11px] font-bold tracking-wider uppercase text-slate-400 ${
-                  sidebarCollapsed ? 'lg:sr-only' : ''
-                }`}
-              >
-                {group.label}
-              </div>
-              <div className="space-y-0.5">
-                {group.items.map((item) => {
+      setBackupStatus({…1126 tokens truncated…ems.map((item) => {
                   const Icon = item.icon;
                   const isActive = activeTab === item.id;
                   return (
@@ -799,7 +691,7 @@ export default function App() {
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Bar Contract: Sidebar toggle + breadcrumb on left, primary action on right */}
-        <header className="sticky top-0 z-30 flex h-15 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 backdrop-blur-sm sm:px-6">
+        <header className="sticky top-0 z-30 flex h-15 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-4 shadow-[0_8px_24px_rgba(31,35,68,0.035)] backdrop-blur-sm sm:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
@@ -861,7 +753,7 @@ export default function App() {
         <main
           id="main-content"
           tabIndex={-1}
-          className="mx-auto w-full max-w-[1320px] flex-1 px-4 py-5 sm:px-6 sm:py-7 focus:outline-none"
+          className="mx-auto w-full max-w-[1480px] flex-1 px-4 py-5 sm:px-6 sm:py-7 xl:px-8 focus:outline-none"
         >
           {loading ? (
             <div className="space-y-4" aria-busy="true" aria-label="Carregando base de questões">
@@ -1116,3 +1008,4 @@ export default function App() {
     </div>
   );
 }
+
