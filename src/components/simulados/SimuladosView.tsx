@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -25,8 +25,6 @@ import {
   createSimuladoAttempt,
   getExamAccuracyValue,
   gradeSimuladoAttempt,
-  loadSimuladoAttemptsFromStorage,
-  saveSimuladoAttemptsToStorage,
 } from '../../utils/simuladoEngine';
 import { SimuladoExamExecution } from './SimuladoExamExecution';
 import { SimuladoHistorySection } from './SimuladoHistorySection';
@@ -39,6 +37,8 @@ interface SimuladosViewProps {
   questions: QuestionRecord[];
   provasMeta: SpecificExamMetadata[];
   studiesMap: Record<string, QuestionEngineeringStudy>;
+  attempts: SimuladoAttemptRecord[];
+  setAttempts: React.Dispatch<React.SetStateAction<SimuladoAttemptRecord[]>>;
   onInspectQuestions: (
     title: string,
     subtitle: string,
@@ -54,22 +54,17 @@ export const SimuladosView: React.FC<SimuladosViewProps> = ({
   questions,
   provasMeta,
   studiesMap,
+  attempts,
+  setAttempts,
   onInspectQuestions,
   onNavigateToPlatformTab,
 }) => {
-  const [attempts, setAttempts] = useState<SimuladoAttemptRecord[]>(() =>
-    loadSimuladoAttemptsFromStorage()
-  );
   const [hubSubTab, setHubSubTab] = useState<'provas' | 'historico'>('provas');
   const [boardFilter, setBoardFilter] = useState<string>('Todas');
   const [mode, setMode] = useState<'hub' | 'executing' | 'report'>('hub');
   const [draftAttempt, setDraftAttempt] =
     useState<SimuladoAttemptRecord | null>(null);
   const [reportAttemptId, setReportAttemptId] = useState<string | null>(null);
-
-  useEffect(() => {
-    saveSimuladoAttemptsToStorage(attempts);
-  }, [attempts]);
 
   const catalog = useMemo(
     () => buildSimuladoExamCatalog(questions, provasMeta, attempts),

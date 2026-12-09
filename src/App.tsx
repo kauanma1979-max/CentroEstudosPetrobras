@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   CheckSquare,
   ClipboardCheck,
+  Cloud,
   Download,
   FileCheck2,
   GitCompare,
@@ -40,16 +41,36 @@ import type {
   SpecificQuestionsPayload,
   StudentAttemptRecord,
 } from './types/exam';
+import type { QuestionStudyMap } from './types/cesgranrio14Analysis';
+import type { SimuladoAttemptRecord } from './types/simulado';
 import {
   buildExamSummaries,
   buildUnifiedDatabase,
   calculatePareto,
-  createBackupPayload,
   createRecordsFromNewExam,
   enrichDatabaseWithAnswerBank,
   mergeSpecificQuestionsDatabase,
-  parseAndReconcileBackup,
 } from './utils/examIntelligence';
+import {
+  loadSimuladoAttemptsFromStorage,
+  saveSimuladoAttemptsToStorage,
+} from './utils/simuladoEngine';
+import {
+  safeReadCesgranrio14StudyMap,
+  safeWriteCesgranrio14StudyMap,
+} from './utils/cesgranrio14Formulas';
+import {
+  createBackupEnvelope,
+  parseBackupDocument,
+} from './services/backupSync/schema';
+import { isBackupDataEmpty } from './services/backupSync/syncEngine';
+import {
+  readPreservedFields,
+  readSyncMetadata,
+  savePreservedFields,
+  saveSafetySnapshot,
+} from './services/backupSync/backupStore';
+import type { BackupSyncData, PreservedBackupFields } from './services/backupSync/types';
 import { OverviewParetoView } from './components/OverviewParetoView';
 import { OriginalQuestionsBankView } from './components/OriginalQuestionsBankView';
 import { SmartLocatorView } from './components/SmartLocatorView';
@@ -71,6 +92,12 @@ import { SimuladosView } from './components/simulados/SimuladosView';
 import { QuestionDrilldownDrawer } from './components/QuestionDrilldownDrawer';
 import { AddExamModal } from './components/AddExamModal';
 
+const BackupSyncView = React.lazy(() =>
+  import('./components/BackupSyncView').then((module) => ({
+    default: module.BackupSyncView,
+  }))
+);
+
 type NavTabId =
   | 'pareto'
   | 'original-bank'
@@ -89,7 +116,8 @@ type NavTabId =
   | 'engineering'
   | 'performance'
   | 'planner'
-  | 'simulados';
+  | 'simulados'
+  | 'backup-sync';
 
 interface NavGroup {
   id: string;
@@ -144,6 +172,11 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'planner', label: 'Planejador e Simulados', icon: Target },
     ],
   },
+  {
+    id: 'dados',
+    label: 'Dados e conta',
+    items: [{ id: 'backup-sync', label: 'Backup e sincronização', icon: Cloud }],
+  },
 ];
 
 const NAV_ITEMS = NAV_GROUPS.flatMap((group) =>
@@ -159,6 +192,7 @@ const LS_SIDEBAR_COLLAPSED = 'exam_intel_sidebar_collapsed_v1';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('pareto');
+  const [backupSyncMounted, setBackupSyncMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -224,6 +258,11 @@ export default function App() {
       }
     }
   );
+  const [simuladoAttempts, setSimuladoAttempts] = useState<SimuladoAttemptRecord[]>(
+    () => loadSimuladoAttemptsFromStorage()
+  );
+  const [cesgranrio14StudyMap, setCesgranrio14StudyMap] =
+    useState<QuestionStudyMap>(() => safeReadCesgranrio14StudyMap());
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -325,6 +364,10 @@ export default function App() {
   }, [loadCsvData]);
 
   useEffect(() => {
+    if (activeTab === 'backup-sync') setBackupSyncMounted(true);
+  }, [activeTab]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(LS_SIDEBAR_COLLAPSED, String(sidebarCollapsed));
     } catch {
@@ -386,6 +429,35 @@ export default function App() {
       // Ignore quota errors
     }
   }, [studentAttempts]);
+
+  useEffect(() => {
+    saveSimuladoAttemptsToStorage(simuladoAttempts);
+  }, [simuladoAttempts]);
+
+  useEffect(() => {
+    safeWriteCesgranrio14StudyMap(cesgranrio14StudyMap);
+  }, [cesgranrio14StudyMap]);
+
+  const backupSyncData = useMemo<BackupSyncData>(
+    () => ({
+      customQuestions,
+      performanceMap,
+      studentAttempts,
+      reasoningOverrides,
+      studiesMap,
+      simuladoAttempts,
+      cesgranrio14StudyMap,
+    }),
+    [
+      customQuestions,
+      performanceMap,
+      studentAttempts,
+      reasoningOverrides,
+      studiesMap,
+      simuladoAttempts,
+      cesgranrio14StudyMap,
+    ]
+  );
 
   const allQuestions = useMemo(
     () => [...baseQuestions, ...customQuestions],
@@ -543,15 +615,50 @@ export default function App() {
     setCustomQuestions([]);
   };
 
-  const handleExportBackup = () => {
+  const applyBackupData = async (
+    data: BackupSyncData,
+    preservedFields: PreservedBackupFields,
+    reason: string,
+    remoteDocument?: unknown
+  ): Promise<boolean> => {
+    const currentPreservedFields = await readPreservedFields();
+    if (!isBackupDataEmpty(backupSyncData, currentPreservedFields)) {
+      const approved = window.confirm(
+        'A operação vai aplicar dados de backup sobre os dados atuais deste navegador. Antes disso será criado um snapshot local. Deseja continuar?'
+      );
+      if (!approved) return false;
+    }
+    await saveSafetySnapshot(
+      {
+        localData: backupSyncData,
+        preservedFields: currentPreservedFields,
+        remoteDocument,
+      },
+      reason
+    );
+    await savePreservedFields(preservedFields);
+    setCustomQuestions(data.customQuestions);
+    setPerformanceMap(data.performanceMap);
+    setStudentAttempts(data.studentAttempts);
+    setReasoningOverrides(data.reasoningOverrides);
+    setStudiesMap(data.studiesMap);
+    setSimuladoAttempts(data.simuladoAttempts);
+    setCesgranrio14StudyMap(data.cesgranrio14StudyMap);
+    return true;
+  };
+
+  const handleExportBackup = async () => {
     try {
-      const payload = createBackupPayload({
-        customQuestions,
-        performanceMap,
-        studentAttempts,
-        reasoningOverrides,
-        studiesMap,
-      });
+      const [preservedFields, metadata] = await Promise.all([
+        readPreservedFields(),
+        Promise.resolve(readSyncMetadata()),
+      ]);
+      const payload = await createBackupEnvelope(
+        backupSyncData,
+        1,
+        metadata.installationId,
+        preservedFields
+      );
       const blob = new Blob([JSON.stringify(payload, null, 2)], {
         type: 'application/json;charset=utf-8',
       });
@@ -564,11 +671,13 @@ export default function App() {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       const totalItems =
-        payload.counts.customQuestions +
-        payload.counts.studentAttempts +
-        payload.counts.performanceEntries +
-        payload.counts.reasoningOverrides +
-        payload.counts.distractorStudies;
+        payload.data.customQuestions.length +
+        payload.data.studentAttempts.length +
+        payload.data.simuladoAttempts.length +
+        Object.keys(payload.data.performanceMap).length +
+        Object.keys(payload.data.reasoningOverrides).length +
+        Object.keys(payload.data.studiesMap).length +
+        Object.keys(payload.data.cesgranrio14StudyMap).length;
       setBackupStatus({
         type: 'ok',
         message: `Backup exportado (${totalItems} registro(s)).`,
@@ -588,19 +697,30 @@ export default function App() {
 
     try {
       const rawText = await file.text();
-      const restored = parseAndReconcileBackup(rawText, baseQuestions);
-      setCustomQuestions(restored.data.customQuestions);
-      setStudentAttempts(restored.data.studentAttempts);
-      setPerformanceMap(restored.data.performanceMap);
-      setReasoningOverrides(restored.data.reasoningOverrides);
-      setStudiesMap(restored.data.studiesMap);
+      const restored = await parseBackupDocument(
+        rawText,
+        baseQuestions,
+        backupSyncData
+      );
+      const applied = await applyBackupData(
+        restored.data,
+        restored.preservedFields,
+        'importação manual de JSON',
+        restored.envelope
+      );
+      if (!applied) {
+        setBackupStatus({ type: 'ok', message: 'Restauração cancelada.' });
+        return;
+      }
 
       const countRestored =
         restored.data.customQuestions.length +
         restored.data.studentAttempts.length +
+        restored.data.simuladoAttempts.length +
         Object.keys(restored.data.performanceMap).length +
         Object.keys(restored.data.reasoningOverrides).length +
-        Object.keys(restored.data.studiesMap).length;
+        Object.keys(restored.data.studiesMap).length +
+        Object.keys(restored.data.cesgranrio14StudyMap).length;
 
       setBackupStatus({
         type: 'ok',
@@ -765,6 +885,7 @@ export default function App() {
               <Upload className="h-3.5 w-3.5 shrink-0" />
               <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Restaurar</span>
               <input
+                id="backup-json-input"
                 type="file"
                 accept="application/json,.json"
                 aria-label="Restaurar backup JSON"
@@ -918,7 +1039,12 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'exam-analysis-cg14' && <Cesgranrio14AnalysisView />}
+              {activeTab === 'exam-analysis-cg14' && (
+                <Cesgranrio14AnalysisView
+                  studyMap={cesgranrio14StudyMap}
+                  setStudyMap={setCesgranrio14StudyMap}
+                />
+              )}
 
               {activeTab === 'locator' && (
                 <SmartLocatorView
@@ -1050,6 +1176,8 @@ export default function App() {
                   questions={allQuestions}
                   provasMeta={provasMeta}
                   studiesMap={studiesMap}
+                  attempts={simuladoAttempts}
+                  setAttempts={setSimuladoAttempts}
                   onInspectQuestions={handleInspectQuestions}
                   onNavigateToPlatformTab={(tab, question) => {
                     if (tab === 'original-bank' && question) {
@@ -1066,6 +1194,33 @@ export default function App() {
                 />
               )}
             </div>
+          )}
+          {backupSyncMounted && (
+            <Suspense
+              fallback={
+                <div
+                  hidden={activeTab !== 'backup-sync'}
+                  className="ui-card p-5 text-sm text-[var(--text-muted)]"
+                  aria-busy="true"
+                >
+                  Carregando backup e sincronização…
+                </div>
+              }
+            >
+              <div hidden={activeTab !== 'backup-sync'}>
+                <BackupSyncView
+                  data={backupSyncData}
+                  baseQuestions={baseQuestions}
+                  onApplyData={applyBackupData}
+                  onExportManual={() => {
+                    void handleExportBackup();
+                  }}
+                  onImportManual={() => {
+                    document.getElementById('backup-json-input')?.click();
+                  }}
+                />
+              </div>
+            </Suspense>
           )}
         </main>
 

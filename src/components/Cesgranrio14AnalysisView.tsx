@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -49,8 +49,6 @@ import {
 } from '../data/cesgranrio14';
 import {
   DEFAULT_STUDY_ENTRY,
-  safeReadCesgranrio14StudyMap,
-  safeWriteCesgranrio14StudyMap,
 } from '../utils/cesgranrio14Formulas';
 import {
   CoverageDonutChart,
@@ -137,11 +135,16 @@ const DISCIPLINE_DISPLAY_CONFIG: {
   },
 ];
 
-export const Cesgranrio14AnalysisView: React.FC = () => {
+interface Cesgranrio14AnalysisViewProps {
+  studyMap: QuestionStudyMap;
+  setStudyMap: React.Dispatch<React.SetStateAction<QuestionStudyMap>>;
+}
+
+export const Cesgranrio14AnalysisView: React.FC<Cesgranrio14AnalysisViewProps> = ({
+  studyMap,
+  setStudyMap,
+}) => {
   const [activeModule, setActiveModule] = useState<AnalysisModuleId>('visao-geral');
-  const [studyMap, setStudyMap] = useState<QuestionStudyMap>(() =>
-    safeReadCesgranrio14StudyMap()
-  );
   const [expandedIds, setExpandedIds] = useState<Record<number, boolean>>({});
   const [expandedMechanismIds, setExpandedMechanismIds] = useState<Record<string, boolean>>({
     'reconhecimento-conceitos': true,
@@ -160,10 +163,6 @@ export const Cesgranrio14AnalysisView: React.FC = () => {
     quickFilter?: 'all' | 'review-needed' | 'difficult' | 'favorite' | 'alerts';
   }>({ key: 0 });
   const [confirmResetProgress, setConfirmResetProgress] = useState(false);
-
-  useEffect(() => {
-    safeWriteCesgranrio14StudyMap(studyMap);
-  }, [studyMap]);
 
   // KPI counts computed dynamically from the 40 specific questions (Q21-Q60)
   const dynamicKpis = useMemo(() => {
