@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 11536)
-Total output lines: 983
-
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -411,7 +408,214 @@ export const PerformanceDashboardView: React.FC<PerformanceDashboardViewProps> =
                         id: 'acertos',
                         label: 'Acertos',
                         value: summary.totalAcertos,
-                        color: '#059…2536 tokens truncated…         className="min-h-[32px] text-xs font-semibold text-[var(--status-error)] hover:underline whitespace-nowrap"
+                        color: '#059669',
+                        icon: 'cobrado',
+                      },
+                      {
+                        id: 'erros',
+                        label: 'Erros',
+                        value: summary.totalErros,
+                        color: '#DC2626',
+                        icon: 'nao_identificado',
+                      },
+                    ]}
+                  />
+                </div>
+
+                <div className="lg:col-span-7">
+                  <HorizontalFrequencyBarChart
+                    title="Aproveitamento por Concurso (%)"
+                    subtitle="Clique em qualquer prova para abrir as questões respondidas."
+                    valueUnit="%"
+                    maxItems={6}
+                    items={summary.porConcurso.map((c) => ({
+                      id: c.label,
+                      label: c.label,
+                      sublabel: `${c.acertos} acerto(s) · ${c.erros} erro(s)`,
+                      value: Math.round(c.taxaAcerto),
+                      color:
+                        c.taxaAcerto >= 75
+                          ? '#059669'
+                          : c.taxaAcerto >= 55
+                            ? '#D97706'
+                            : '#DC2626',
+                      questions: c.questoesTodas,
+                    }))}
+                    onSelectBar={(item) => {
+                      if (item.questions && item.questions.length > 0) {
+                        onInspectQuestions(
+                          `Desempenho em ${item.label}`,
+                          `${item.value}% de acerto (${item.questions.length} questão(ões) respondida(s))`,
+                          item.questions
+                        );
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Subject & Subtopic Accuracy */}
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <section className="ui-card p-5">
+                  <h2 className="ui-section-title">
+                    Percentual de Acertos por Matéria
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    Clique em qualquer matéria para inspecionar as questões respondidas e erradas.
+                  </p>
+                  <div className="mt-4 space-y-3">
+                    {summary.porMateria.map((m) => (
+                      <div key={m.label} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onInspectQuestions(
+                                `Desempenho — ${m.label}`,
+                                `${m.acertos} acertos · ${m.erros} erros · ${m.taxaAcerto.toFixed(1)}% de aproveitamento`,
+                                m.questoesTodas
+                              )
+                            }
+                            className="truncate text-left font-medium text-[var(--text-primary)] hover:text-[var(--brand-primary-ink)]"
+                          >
+                            {m.label}
+                          </button>
+                          <span className="shrink-0 font-mono text-[var(--text-secondary)] tabular-nums">
+                            <strong
+                              className={
+                                m.taxaAcerto >= 75
+                                  ? 'text-[var(--status-success)]'
+                                  : m.taxaAcerto >= 55
+                                    ? 'text-[var(--status-warning)]'
+                                    : 'text-[var(--status-error)]'
+                              }
+                            >
+                              {m.taxaAcerto.toFixed(0)}%
+                            </strong>{' '}
+                            <span className="text-[var(--text-muted)]">
+                              ({m.acertos}/{m.totalRespondidas})
+                            </span>
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-xs bg-[var(--bg-surface-subtle)]">
+                          <div
+                            className={`h-full ${
+                              m.taxaAcerto >= 75
+                                ? 'bg-[#059669]'
+                                : m.taxaAcerto >= 55
+                                  ? 'bg-[#D97706]'
+                                  : 'bg-[#DC2626]'
+                            }`}
+                            style={{ width: `${Math.max(4, m.taxaAcerto)}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Subtopic Accuracy Table */}
+                <section className="ui-card p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="ui-section-title">
+                        Percentual por Subtópico
+                      </h2>
+                      <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                        Detalhamento granular para evitar falsos domínios na matéria.
+                      </p>
+                    </div>
+                    <input
+                      type="text"
+                      value={subtopicSearch}
+                      onChange={(e) => setSubtopicSearch(e.target.value)}
+                      placeholder="Filtrar subtópico..."
+                      aria-label="Filtrar desempenho por subtópico"
+                      className="ui-input !w-full sm:!w-48"
+                    />
+                  </div>
+
+                  <div className="mt-3 max-h-72 overflow-y-auto divide-y divide-[var(--border-subtle)]">
+                    {filteredSubtopics.map((s) => (
+                      <div
+                        key={`${s.parentGrupo}::${s.label}`}
+                        className="flex items-center justify-between gap-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onInspectQuestions(
+                                `Subtópico — ${s.label}`,
+                                `${s.parentGrupo} · ${s.acertos} acerto(s) e ${s.erros} erro(s)`,
+                                s.questoesTodas
+                              )
+                            }
+                            className="truncate text-left font-medium text-[var(--text-primary)] hover:text-[var(--brand-primary-ink)]"
+                          >
+                            {s.label}
+                          </button>
+                          <div className="truncate text-[11px] text-[var(--text-muted)]">
+                            {s.parentGrupo}
+                          </div>
+                        </div>
+                        <div className="shrink-0 text-right font-mono tabular-nums">
+                          <span
+                            className={`font-bold ${
+                              s.taxaAcerto >= 75
+                                ? 'text-[var(--status-success)]'
+                                : s.taxaAcerto >= 55
+                                  ? 'text-[var(--status-warning)]'
+                                  : 'text-[var(--status-error)]'
+                            }`}
+                          >
+                            {s.taxaAcerto.toFixed(0)}%
+                          </span>
+                          <span className="ml-1.5 text-[11px] text-[var(--text-muted)]">
+                            ({s.acertos}/{s.totalRespondidas})
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+
+              {/* Errors by Board + Errors by Exam */}
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <section className="ui-card p-5">
+                  <h2 className="ui-section-title">
+                    Erros e Aproveitamento por Banca
+                  </h2>
+                  <div className="mt-3 divide-y divide-[var(--border-subtle)]">
+                    {summary.porBanca.map((b) => (
+                      <div
+                        key={b.label}
+                        className="flex items-center justify-between gap-3 py-2.5 text-xs"
+                      >
+                        <div>
+                          <div className="font-semibold text-[var(--text-primary)]">
+                            {b.label}
+                          </div>
+                          <div className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                            {b.acertos} acertos · {b.erros} erros
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono font-bold text-[var(--text-primary)] tabular-nums">
+                            {b.taxaAcerto.toFixed(0)}%
+                          </span>
+                          {b.questoesErradas.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onInspectQuestions(
+                                  `Erros na banca ${b.label}`,
+                                  `${b.questoesErradas.length} questão(ões) errada(s)`,
+                                  b.questoesErradas
+                                )
+                              }
+                              className="min-h-[32px] text-xs font-semibold text-[var(--status-error)] hover:underline whitespace-nowrap"
                             >
                               Ver erros ({b.questoesErradas.length})
                             </button>
@@ -776,4 +980,3 @@ export const PerformanceDashboardView: React.FC<PerformanceDashboardViewProps> =
     </div>
   );
 };
-
