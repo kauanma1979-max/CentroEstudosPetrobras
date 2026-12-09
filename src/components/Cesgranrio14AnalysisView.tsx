@@ -102,7 +102,7 @@ const DISCIPLINE_DISPLAY_CONFIG: {
     discipline: 'Física, Mecânica e Hidráulica',
     range: 'Q34–Q41',
     moduleId: 'fisica-mecanica',
-    color: '#14213D',
+    color: '#7156E8',
     icon: 'parcial',
   },
   {
@@ -116,14 +116,14 @@ const DISCIPLINE_DISPLAY_CONFIG: {
     discipline: 'Instrumentação e Controle',
     range: 'Q42–Q46',
     moduleId: 'instrumentacao',
-    color: '#4338CA',
+    color: '#4F46E5',
     icon: 'cobrado',
   },
   {
     discipline: 'Metrologia, Fluidos e Termodinâmica',
     range: 'Q47–Q50',
     moduleId: 'metrologia-fluidos',
-    color: '#059669',
+    color: '#16A34A',
     icon: 'neutral',
   },
   {

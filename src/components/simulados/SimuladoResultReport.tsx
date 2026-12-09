@@ -4,13 +4,17 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
+  CheckCircle2,
+  ClipboardCheck,
   Clock,
   ExternalLink,
+  FileText,
   FileWarning,
   Layers,
   MinusCircle,
   RotateCcw,
   Search,
+  Target,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -31,6 +35,7 @@ import {
   HorizontalFrequencyBarChart,
 } from '../DataVizCharts';
 import { QuestionVisualAndPdfPanel } from '../QuestionVisualAndPdfPanel';
+import { DashboardMetricCard } from '../ui/DashboardMetricCard';
 
 export type SimuladoTargetTab =
   | 'locator'
@@ -187,7 +192,7 @@ export const SimuladoResultReport: React.FC<SimuladoResultReportProps> = ({
       id: 'corretas',
       label: 'Corretas',
       value: graded.correctCount,
-      color: '#059669',
+      color: '#16A34A',
       icon: 'cobrado' as const,
     },
     {
@@ -340,98 +345,64 @@ export const SimuladoResultReport: React.FC<SimuladoResultReportProps> = ({
         </div>
       )}
 
-      {/* Unified Compact KPI Summary Strip (Hairline Divided) */}
+      {/* Cognify KPI Summary Strip (1 Vibrant Hero + 4 Pastel Cards) */}
       <section
-        className="ui-card grid grid-cols-1 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 lg:grid-cols-5 lg:divide-x lg:divide-y-0"
+        className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5"
         aria-label="Indicadores de desempenho do simulado"
       >
-        <div className="px-5 py-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Questões da prova
-          </div>
-          <div className="mt-1 font-mono text-2xl font-bold text-[var(--text-primary)] tabular-nums">
-            {graded.totalQuestions}
-          </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-            {graded.gradableCount} válidas
-            {graded.annulledCount > 0 ? ` · ${graded.annulledCount} anul.` : ''}
-            {graded.pendingKeyCount > 0 ? ` · ${graded.pendingKeyCount} pend.` : ''}
-          </div>
-        </div>
-
-        <div className="px-5 py-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Respondidas / Branco
-          </div>
-          <div className="mt-1 font-mono text-2xl font-bold text-[var(--text-primary)] tabular-nums">
-            {graded.answeredCount}
-            <span className="ml-1.5 text-sm font-medium text-[var(--text-muted)]">
-              / {graded.blankCount} branco
-            </span>
-          </div>
-          <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-            Em branco não conta como erro
-          </div>
-        </div>
-
-        <div className="px-5 py-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Acertos e Erros
-          </div>
-          <div className="mt-1 flex items-baseline gap-2 font-mono text-2xl font-bold tabular-nums">
-            <span className="text-[var(--status-success)]">
-              {graded.correctCount}
-            </span>
-            <span className="text-xs font-normal text-[var(--text-muted)]">
-              acertos ·
-            </span>
-            <span className="text-[var(--status-error)]">
-              {graded.wrongCount}
-            </span>
-            <span className="text-xs font-normal text-[var(--text-muted)]">
-              erros
-            </span>
-          </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-            {graded.answeredGradableCount} corrigíveis respondidas
-          </div>
-        </div>
-
-        <div className="px-5 py-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Aproveitamento
-          </div>
-          <div className="mt-1 font-mono text-2xl font-bold text-[var(--brand-primary-ink)] tabular-nums">
-            {graded.accuracyOverAnsweredPct !== null
+        <DashboardMetricCard
+          tone="hero"
+          icon={Target}
+          label="Aproveitamento"
+          value={
+            graded.accuracyOverAnsweredPct !== null
               ? `${graded.accuracyOverAnsweredPct.toFixed(1)}%`
-              : '—'}
-          </div>
-          <div className="mt-1 text-[11px] leading-snug text-[var(--text-muted)]">
-            {graded.accuracyOverAnsweredPct !== null
-              ? `das ${graded.answeredGradableCount} respondidas`
-              : 'Sem questões respondidas'}
-            {graded.accuracyOverGradablePct !== null &&
-              graded.blankCount > 0 && (
-                <span className="block font-mono tabular-nums">
-                  ({graded.accuracyOverGradablePct.toFixed(1)}% de{' '}
-                  {graded.gradableCount} válidas)
-                </span>
-              )}
-          </div>
-        </div>
+              : '—'
+          }
+          subtitle={
+            graded.accuracyOverAnsweredPct !== null
+              ? `${graded.answeredGradableCount} corrigíveis respondidas${
+                  graded.accuracyOverGradablePct !== null && graded.blankCount > 0
+                    ? ` (${graded.accuracyOverGradablePct.toFixed(1)}% válidas)`
+                    : ''
+                }`
+              : 'Sem questões respondidas'
+          }
+        />
 
-        <div className="px-5 py-4">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            <Clock className="h-3.5 w-3.5" />
-            Tempo de realização
-          </div>
-          <div className="mt-1 font-mono text-2xl font-bold text-[var(--text-primary)] tabular-nums">
-            {formatDurationSeconds(attempt.elapsedSeconds)}
-          </div>
-          <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-            {formattedDate}
-          </div>
-        </div>
+        <DashboardMetricCard
+          tone="pastel-blue"
+          icon={FileText}
+          label="Questões da prova"
+          value={graded.totalQuestions}
+          subtitle={`${graded.gradableCount} válidas${
+            graded.annulledCount > 0 ? ` · ${graded.annulledCount} anul.` : ''
+          }${graded.pendingKeyCount > 0 ? ` · ${graded.pendingKeyCount} pend.` : ''}`}
+        />
+
+        <DashboardMetricCard
+          tone="pastel-lilac"
+          icon={ClipboardCheck}
+          label="Respondidas / Branco"
+          value={`${graded.answeredCount} / ${graded.blankCount}`}
+          subtitle="Em branco não conta como erro"
+        />
+
+        <DashboardMetricCard
+          tone="pastel-green"
+          icon={CheckCircle2}
+          label="Acertos e Erros"
+          value={`${graded.correctCount} · ${graded.wrongCount}`}
+          subtitle={`${graded.correctCount} acertos · ${graded.wrongCount} erros`}
+        />
+
+        <DashboardMetricCard
+          tone="pastel-amber"
+          icon={Clock}
+          label="Tempo de realização"
+          value={formatDurationSeconds(attempt.elapsedSeconds)}
+          subtitle={formattedDate}
+        />
       </section>
 
       {/* Real-Data Charts Grid */}
@@ -467,7 +438,7 @@ export const SimuladoResultReport: React.FC<SimuladoResultReportProps> = ({
                 value: Math.round(d.accuracyAnsweredPct || 0),
                 color:
                   (d.accuracyAnsweredPct || 0) >= 75
-                    ? '#059669'
+                    ? '#16A34A'
                     : (d.accuracyAnsweredPct || 0) >= 55
                       ? '#D97706'
                       : '#DC2626',
@@ -516,7 +487,7 @@ export const SimuladoResultReport: React.FC<SimuladoResultReportProps> = ({
                 value: Math.round(t.accuracyAnsweredPct || 0),
                 color:
                   (t.accuracyAnsweredPct || 0) >= 75
-                    ? '#059669'
+                    ? '#16A34A'
                     : (t.accuracyAnsweredPct || 0) >= 55
                       ? '#D97706'
                       : '#DC2626',

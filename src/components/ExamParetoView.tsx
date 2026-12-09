@@ -162,7 +162,7 @@ export const ExamParetoView: React.FC<ExamParetoViewProps> = ({
         subtitle="Contrasta a concentração percentual da prova selecionada com o comportamento histórico consolidado."
         series={[
           { key: 'prova', label: 'Nesta prova (%)', color: '#2563EB' },
-          { key: 'media', label: 'Média histórica (%)', color: '#14213D' },
+          { key: 'media', label: 'Média histórica (%)', color: '#7156E8' },
         ]}
         categories={examPareto.slice(0, 8).map((row) => ({
           id: row.grupo,

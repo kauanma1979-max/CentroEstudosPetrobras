@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, EyeOff, FileText, RotateCcw, Search } from 'lucide-react';
 import type {
   LocatorFilters,
@@ -14,6 +14,8 @@ interface SmartLocatorViewProps {
   questions: QuestionRecord[];
   performanceMap: Record<string, QuestionPerformance>;
   onSelectQuestion: (q: QuestionRecord, allMatches: QuestionRecord[]) => void;
+  initialQuery?: string | null;
+  onConsumeInitialQuery?: () => void;
 }
 
 const INITIAL_FILTERS: LocatorFilters = {
@@ -34,9 +36,17 @@ export const SmartLocatorView: React.FC<SmartLocatorViewProps> = ({
   questions,
   performanceMap,
   onSelectQuestion,
+  initialQuery = null,
+  onConsumeInitialQuery,
 }) => {
   const [filters, setFilters] = useState<LocatorFilters>(INITIAL_FILTERS);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!initialQuery) return;
+    setFilters({ ...INITIAL_FILTERS, query: initialQuery });
+    onConsumeInitialQuery?.();
+  }, [initialQuery, onConsumeInitialQuery]);
 
   const options = useMemo(() => {
     const uniq = (arr: string[]) => Array.from(new Set(arr)).filter(Boolean).sort();

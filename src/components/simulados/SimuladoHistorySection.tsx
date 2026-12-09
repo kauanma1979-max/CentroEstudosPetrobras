@@ -211,10 +211,28 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                       <td className="px-3 py-3 text-right font-mono text-[var(--text-muted)] tabular-nums">
                         {row.blankCount}
                       </td>
-                      <td className="px-5 py-3 text-right font-mono font-bold tabular-nums sm:px-6">
-                        {row.accuracyPct !== null
-                          ? `${row.accuracyPct.toFixed(1)}%`
-                          : '—'}
+                      <td className="min-w-[160px] px-5 py-3 text-right font-mono font-bold tabular-nums sm:px-6">
+                        {row.accuracyPct !== null ? (
+                          <div className="flex items-center justify-end gap-2.5">
+                            <div className="h-2 w-24 overflow-hidden rounded-full bg-[var(--bg-surface-subtle)]">
+                              <div
+                                className={`h-full rounded-full ${
+                                  row.accuracyPct >= 75
+                                    ? 'bg-[#16A34A]'
+                                    : row.accuracyPct >= 55
+                                      ? 'bg-[#D97706]'
+                                      : 'bg-[#DC2626]'
+                                }`}
+                                style={{ width: `${Math.max(4, row.accuracyPct)}%` }}
+                              />
+                            </div>
+                            <span className="w-12 text-right">
+                              {row.accuracyPct.toFixed(1)}%
+                            </span>
+                          </div>
+                        ) : (
+                          '—'
+                        )}
                       </td>
                     </tr>
                   );
@@ -573,8 +591,28 @@ export const SimuladoHistorySection: React.FC<SimuladoHistorySectionProps> = ({
                           ? `${att.questionIds.length - answeredNow} pend.`
                           : '—'}
                     </td>
-                    <td className="px-3 py-3 text-right font-mono font-bold text-[var(--brand-primary-ink)] tabular-nums">
-                      {acc >= 0 ? `${acc.toFixed(1)}%` : '—'}
+                    <td className="min-w-[145px] px-3 py-3 text-right font-mono font-bold text-[var(--brand-primary-ink)] tabular-nums">
+                      {acc >= 0 ? (
+                        <div className="flex items-center justify-end gap-2">
+                          <div className="h-2 w-20 overflow-hidden rounded-full bg-[var(--bg-surface-subtle)]">
+                            <div
+                              className={`h-full rounded-full ${
+                                acc >= 75
+                                  ? 'bg-[#16A34A]'
+                                  : acc >= 55
+                                    ? 'bg-[#D97706]'
+                                    : 'bg-[#DC2626]'
+                              }`}
+                              style={{ width: `${Math.max(4, acc)}%` }}
+                            />
+                          </div>
+                          <span className="w-12 text-right">
+                            {acc.toFixed(1)}%
+                          </span>
+                        </div>
+                      ) : (
+                        '—'
+                      )}
                     </td>
                     <td className="max-w-[220px] px-3 py-3">
                       {res && res.topErrorTopics.length > 0 ? (

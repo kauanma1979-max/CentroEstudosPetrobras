@@ -234,7 +234,7 @@ export const BoardsAndPerformanceView: React.FC<BoardsAndPerformanceViewProps> =
             subtitle="Clique em qualquer barra para abrir as questões correspondentes de CESGRANRIO ou CEBRASPE."
             series={[
               { key: 'cesgranrio', label: 'CESGRANRIO (%)', color: '#2563EB' },
-              { key: 'cebraspe', label: 'CEBRASPE (%)', color: '#14213D' },
+              { key: 'cebraspe', label: 'CEBRASPE (%)', color: '#7156E8' },
             ]}
             categories={comparison.criterios.map((c) => ({
               id: c.criterio,

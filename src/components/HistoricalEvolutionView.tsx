@@ -9,7 +9,7 @@ interface HistoricalEvolutionViewProps {
   onInspectQuestions: (title: string, subtitle: string, list: QuestionRecord[]) => void;
 }
 
-const MULTI_COLORS = ['#14213D', '#2563EB', '#4338CA', '#06B6D4'];
+const MULTI_COLORS = ['#7156E8', '#2563EB', '#16A34A', '#D97706'];
 
 export const HistoricalEvolutionView: React.FC<HistoricalEvolutionViewProps> = ({
   questions,
@@ -315,7 +315,7 @@ export const HistoricalEvolutionView: React.FC<HistoricalEvolutionViewProps> = (
                 {coords.length > 1 && (
                   <polyline
                     fill="none"
-                    stroke="#2563EB"
+                    stroke="#7156E8"
                     strokeWidth={2.5}
                     strokeLinejoin="round"
                     points={polylinePoints}
@@ -339,7 +339,7 @@ export const HistoricalEvolutionView: React.FC<HistoricalEvolutionViewProps> = (
                       cx={x}
                       cy={y}
                       r={6}
-                      fill={point.frequencia > 0 ? '#14213D' : '#CBD5E1'}
+                      fill={point.frequencia > 0 ? '#7156E8' : '#CBD5E1'}
                       stroke="#ffffff"
                       strokeWidth={2}
                     />

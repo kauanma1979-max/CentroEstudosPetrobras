@@ -301,19 +301,19 @@ export const HorizontalFrequencyBarChart: React.FC<
             const barColor =
               item.color ||
               (idx === 0
-                ? '#14213D'
+                ? '#7156E8'
                 : idx < 3
                   ? '#2563EB'
                   : idx < 6
-                    ? '#4338CA'
-                    : '#06B6D4');
+                    ? '#4F46E5'
+                    : '#0D9488');
             return (
               <button
                 key={item.id}
                 type="button"
                 disabled={!onSelectBar}
                 onClick={() => onSelectBar?.(item)}
-                className="group block w-full rounded-lg border border-transparent px-2 py-1.5 text-left transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-default"
+                className="group block w-full rounded-xl border border-transparent px-2.5 py-2 text-left transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] disabled:cursor-default"
               >
                 <div className="flex items-baseline justify-between gap-2 text-xs">
                   <span className="min-w-0 truncate font-medium text-[var(--text-primary)] group-hover:text-[var(--brand-primary)]">
@@ -332,9 +332,9 @@ export const HorizontalFrequencyBarChart: React.FC<
                     )}
                   </span>
                 </div>
-                <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-sm bg-[var(--bg-surface-subtle)]">
+                <div className="mt-1.5 h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-subtle)]">
                   <div
-                    className="h-full rounded-sm transition-all duration-200"
+                    className="h-full rounded-full transition-all duration-200"
                     style={{ width: `${widthPct}%`, backgroundColor: barColor }}
                   />
                 </div>
@@ -511,7 +511,7 @@ export const GroupedComparisonBarChart: React.FC<
                         y={y}
                         width={barW}
                         height={barH}
-                        rx={3}
+                        rx={5}
                         fill={s.color}
                         className={onSelectCell ? 'cursor-pointer hover:opacity-85' : ''}
                         onMouseEnter={() =>
@@ -817,22 +817,22 @@ export const HeatmapMatrixChart: React.FC<HeatmapMatrixChartProps> = ({
   const getCellStyle = (count: number, max: number) => {
     if (count === 0 || max === 0) {
       return {
-        bg: '#F8FAFC',
+        bg: '#F8F9FC',
         text: '#94A3B8',
-        border: '#E2E8F0',
+        border: '#E3E6F0',
       };
     }
     const ratio = count / max;
     if (ratio >= 0.75) {
-      return { bg: '#14213D', text: '#FFFFFF', border: '#14213D' };
+      return { bg: '#5B43D6', text: '#FFFFFF', border: '#5B43D6' };
     }
     if (ratio >= 0.5) {
-      return { bg: '#4338CA', text: '#FFFFFF', border: '#4338CA' };
+      return { bg: '#7156E8', text: '#FFFFFF', border: '#7156E8' };
     }
     if (ratio >= 0.25) {
-      return { bg: '#93C5FD', text: '#172033', border: '#60A5FA' };
+      return { bg: '#C7D2FE', text: '#1E1B4B', border: '#A5B4FC' };
     }
-    return { bg: '#E0E7FF', text: '#1E3A8A', border: '#C7D2FE' };
+    return { bg: '#EEF2FF', text: '#312E81', border: '#DDE3FA' };
   };
 
   return (
@@ -846,11 +846,11 @@ export const HeatmapMatrixChart: React.FC<HeatmapMatrixChartProps> = ({
         </div>
         <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
           <span>Menor</span>
-          <span className="h-3 w-3 rounded-xs border border-[#E2E8F0] bg-[#F8FAFC]" />
-          <span className="h-3 w-3 rounded-xs bg-[#E0E7FF]" />
-          <span className="h-3 w-3 rounded-xs bg-[#93C5FD]" />
-          <span className="h-3 w-3 rounded-xs bg-[#4338CA]" />
-          <span className="h-3 w-3 rounded-xs bg-[#14213D]" />
+          <span className="h-3 w-3 rounded-xs border border-[#E3E6F0] bg-[#F8F9FC]" />
+          <span className="h-3 w-3 rounded-xs bg-[#EEF2FF]" />
+          <span className="h-3 w-3 rounded-xs bg-[#C7D2FE]" />
+          <span className="h-3 w-3 rounded-xs bg-[#7156E8]" />
+          <span className="h-3 w-3 rounded-xs bg-[#5B43D6]" />
           <span>Maior</span>
         </div>
       </div>

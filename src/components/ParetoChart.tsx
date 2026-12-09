@@ -66,7 +66,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
 
         <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)]">
           <span className="flex items-center gap-2">
-            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-[#2563EB]" aria-hidden="true" />
+            <span className="inline-block h-2.5 w-2.5 rounded-xs bg-[#7156E8]" aria-hidden="true" />
             Núcleo vital (até 80%)
           </span>
           <span className="flex items-center gap-2">
@@ -97,14 +97,14 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                   y1={y}
                   x2={width - padRight}
                   y2={y}
-                  stroke="#E2E8F0"
+                  stroke="#EAECF5"
                   strokeWidth={1}
                 />
                 <text
                   x={padLeft - 8}
                   y={y + 4}
                   textAnchor="end"
-                  className="fill-[#526077] font-mono text-[11px]"
+                  className="fill-[#646B84] font-mono text-[11px]"
                 >
                   {tick}
                 </text>
@@ -122,7 +122,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 y={y + 4}
                 textAnchor="start"
                 className={`font-mono text-[11px] ${
-                  pct === 80 ? 'fill-[#B45309] font-semibold' : 'fill-[#526077]'
+                  pct === 80 ? 'fill-[#B45309] font-semibold' : 'fill-[#646B84]'
                 }`}
               >
                 {pct}%
@@ -157,13 +157,13 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             const isHovered = hoveredIdx === idx;
             const fill = row.isNucleo80
               ? isHovered
-                ? '#14213D'
+                ? '#5D42D4'
                 : idx === 0
-                  ? '#14213D'
-                  : '#2563EB'
+                  ? '#7156E8'
+                  : '#3B82F6'
               : isHovered
                 ? '#64748B'
-                : '#CBD5E1';
+                : '#D0D5E4';
 
             const shortLabel =
               row.grupo.length > 22 ? `${row.grupo.slice(0, 20)}…` : row.grupo;
@@ -190,7 +190,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                   y={barTop}
                   width={barW}
                   height={barH}
-                  rx={4}
+                  rx={6}
                   fill={fill}
                   className="transition-colors duration-150"
                 />
@@ -198,7 +198,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                   x={cx}
                   y={barTop - 6}
                   textAnchor="middle"
-                  className="fill-[#172033] font-mono text-[11px] font-semibold"
+                  className="fill-[#141726] font-mono text-[11px] font-semibold"
                 >
                   {row.frequencia}
                 </text>
@@ -207,7 +207,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                   y={padTop + plotH + 16}
                   textAnchor="end"
                   transform={`rotate(-26, ${cx}, ${padTop + plotH + 16})`}
-                  className="fill-[#334155] text-[11px] font-medium"
+                  className="fill-[#4B5168] text-[11px] font-medium"
                 >
                   {shortLabel}
                 </text>
