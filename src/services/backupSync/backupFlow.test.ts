@@ -19,7 +19,9 @@ import { pickOfficialBackupFile } from './googlePicker';
 import {
   createOfficialBackupFile,
   DriveApiError,
+  findOfficialBackupFiles,
   OFFICIAL_BACKUP_FILENAME,
+  readDriveBackup,
 } from './driveApi';
 import {
   createBackupEnvelope,
@@ -1021,5 +1023,60 @@ test('homologation safety 1-7: confirmation before linking, cancel safety, no du
   assert.equal(driveState.patchCalls[0].fileId, 'drive-file-existing');
   assert.equal(meta.lastSyncedRevision, 3);
 });
+
+test('official backup filename standardization: locates and enforces CENTRAL_DE_PROVAS_BACKUP.json only', async () => {
+  assert.equal(OFFICIAL_BACKUP_FILENAME, 'CENTRAL_DE_PROVAS_BACKUP.json');
+
+  const capturedQueries: string[] = [];
+  const fakeFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.includes('/drive/v3/files?q=')) {
+      capturedQueries.push(decodeURIComponent(url));
+      return new Response(
+        JSON.stringify({
+          files: [
+            {
+              id: 'legacy-1',
+              name: 'central-provas-backup.json',
+              mimeType: 'application/json',
+              trashed: false,
+            },
+            {
+              id: 'official-1',
+              name: 'CENTRAL_DE_PROVAS_BACKUP.json',
+              mimeType: 'application/json',
+              trashed: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/drive/v3/files/legacy-1')) {
+      return new Response(
+        JSON.stringify({
+          id: 'legacy-1',
+          name: 'central-provas-backup.json',
+          mimeType: 'application/json',
+          trashed: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const found = await findOfficialBackupFiles('mem-token', fakeFetch);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].id, 'official-1');
+  assert.equal(found[0].name, 'CENTRAL_DE_PROVAS_BACKUP.json');
+  assert.ok(capturedQueries[0].includes("name = 'CENTRAL_DE_PROVAS_BACKUP.json' and trashed = false"));
+
+  await assert.rejects(
+    readDriveBackup('mem-token', 'legacy-1', fakeFetch),
+    /CENTRAL_DE_PROVAS_BACKUP\.json/
+  );
+});
+
 
 

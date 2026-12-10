@@ -1,5 +1,6 @@
 import { hasGoogleDriveOAuthConfig } from './googleIdentity';
 import { GOOGLE_DRIVE_INTEGRATION_CONFIG } from './driveIntegrationConfig';
+import { OFFICIAL_BACKUP_FILENAME } from './driveApi';
 import type { GooglePickerApi, GooglePickerView } from './googleBrowserTypes';
 
 export interface PickedDriveFile {
@@ -81,7 +82,7 @@ export async function pickOfficialBackupFile(token: string): Promise<PickedDrive
       .setAppId(projectNumber)
       .setOAuthToken(token)
       .setDeveloperKey(apiKey)
-      .setTitle('Selecione CENTRAL_DE_PROVAS_BACKUP.json')
+      .setTitle('Selecione ' + OFFICIAL_BACKUP_FILENAME)
       .addView(view)
       .setCallback((data) => {
         if (data.action === pickerApi.Action.CANCEL) {
