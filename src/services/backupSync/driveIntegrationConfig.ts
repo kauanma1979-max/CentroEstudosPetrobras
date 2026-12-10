@@ -7,7 +7,7 @@
  * - Google Cloud: CentroEstudosPetrobras Drive (Drive API v3 + Picker API)
  */
 export const CENTRAL_PROVAS_FIREBASE_CONFIG = {
-  apiKey: 'AIzaSyCPFf9ze67rc5y8KZoPIqLVgoI3ooDZE',
+  apiKey: 'AIzaSyCPFf9ze67ikrc5y8KZoPIqLVgoI3ooDZE',
   authDomain: 'central-de-provas-petrobras.firebaseapp.com',
   projectId: 'central-de-provas-petrobras',
   appId: '1:808861759491:web:f39270d97805e803c97636',
