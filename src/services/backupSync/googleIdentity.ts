@@ -17,21 +17,48 @@ function getOAuthApi(): GoogleOAuthApi {
 function loadGoogleIdentityScript(): Promise<void> {
   if (window.google?.accounts?.oauth2) return Promise.resolve();
   if (scriptPromise) return scriptPromise;
-  scriptPromise = new Promise((resolve, reject) => {
+  scriptPromise = new Promise<void>((resolve, reject) => {
+    let settled = false;
     const existing = document.querySelector<HTMLScriptElement>(
       'script[src="' + GOOGLE_IDENTITY_SCRIPT + '"]'
     );
-    const script = existing || document.createElement('script');
+    if (existing && existing.dataset.gsiState === 'error') {
+      existing.remove();
+    }
+    const activeExisting = document.querySelector<HTMLScriptElement>(
+      'script[src="' + GOOGLE_IDENTITY_SCRIPT + '"]'
+    );
+    const script = activeExisting || document.createElement('script');
+    const cleanupTimeout = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      scriptPromise = null;
+      reject(new Error('Tempo esgotado ao carregar a autorização Google (GIS).'));
+    }, 20_000);
+    const finishLoad = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(cleanupTimeout);
+      fn();
+    };
     script.async = true;
     script.defer = true;
     script.src = GOOGLE_IDENTITY_SCRIPT;
-    script.onload = () => resolve();
+    script.onload = () => {
+      script.dataset.gsiState = 'loaded';
+      finishLoad(() => resolve());
+    };
     script.onerror = () => {
+      script.dataset.gsiState = 'error';
       scriptPromise = null;
       script.remove();
-      reject(new Error('Não foi possível carregar a autorização Google.'));
+      finishLoad(() => reject(new Error('Não foi possível carregar a autorização Google.')));
     };
-    if (!existing) document.head.appendChild(script);
+    if (!activeExisting) {
+      document.head.appendChild(script);
+    } else if (window.google?.accounts?.oauth2) {
+      finishLoad(() => resolve());
+    }
   });
   return scriptPromise;
 }
@@ -61,46 +88,56 @@ export async function requestDriveAccessToken(loginHint?: string): Promise<strin
       window.clearTimeout(timeout);
       callback();
     };
-    const client = getOAuthApi().initTokenClient({
-      client_id: clientId,
-      scope: DRIVE_FILE_SCOPE,
-      callback: (response: GoogleTokenResponse) => {
-        if (response.error || !response.access_token) {
-          finish(() =>
-            reject(
-              new Error(
-                response.error_description ||
-                  response.error ||
-                  'O Google não concedeu autorização para o Drive.'
+    try {
+      const client = getOAuthApi().initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_FILE_SCOPE,
+        callback: (response: GoogleTokenResponse) => {
+          if (response.error || !response.access_token) {
+            finish(() =>
+              reject(
+                new Error(
+                  response.error_description ||
+                    response.error ||
+                    'O Google não concedeu autorização para o Drive.'
+                )
               )
-            )
-          );
-          return;
-        }
-        const granted = new Set((response.scope || '').split(/\s+/).filter(Boolean));
-        if (!granted.has(DRIVE_FILE_SCOPE)) {
-          finish(() =>
-            reject(new Error('A autorização recebida não inclui o escopo drive.file.'))
-          );
-          return;
-        }
-        accessToken = response.access_token || null;
-        tokenExpiresAt = Date.now() + Math.max(0, response.expires_in || 0) * 1000;
-        finish(() => resolve(accessToken as string));
-      },
-      error_callback: (error) => {
-        const errorMessage =
-          error.type === 'popup_failed_to_open'
-            ? 'O navegador bloqueou o popup de autorização do Google Drive. Permita popups para este site e tente novamente.'
-            : error.type === 'popup_closed'
-              ? 'A janela de autorização do Google Drive foi fechada antes da conclusão.'
-              : error.message || 'A janela de autorização foi fechada.';
-        finish(() => reject(new Error(errorMessage)));
-      },
-    });
-    client.requestAccessToken(
-      loginHint ? { hint: loginHint, prompt: 'select_account' } : { prompt: 'select_account' }
-    );
+            );
+            return;
+          }
+          const granted = new Set((response.scope || '').split(/\s+/).filter(Boolean));
+          if (!granted.has(DRIVE_FILE_SCOPE)) {
+            finish(() =>
+              reject(new Error('A autorização recebida não inclui o escopo drive.file.'))
+            );
+            return;
+          }
+          accessToken = response.access_token || null;
+          tokenExpiresAt = Date.now() + Math.max(0, response.expires_in || 0) * 1000;
+          finish(() => resolve(accessToken as string));
+        },
+        error_callback: (error) => {
+          const errorMessage =
+            error.type === 'popup_failed_to_open'
+              ? 'O navegador bloqueou o popup de autorização do Google Drive. Permita popups para este site e tente novamente.'
+              : error.type === 'popup_closed'
+                ? 'A janela de autorização do Google Drive foi fechada antes da conclusão.'
+                : error.message || 'A janela de autorização foi fechada.';
+          finish(() => reject(new Error(errorMessage)));
+        },
+      });
+      client.requestAccessToken(
+        loginHint ? { hint: loginHint, prompt: 'select_account' } : { prompt: 'select_account' }
+      );
+    } catch (error) {
+      finish(() =>
+        reject(
+          error instanceof Error
+            ? error
+            : new Error('Falha ao iniciar o fluxo OAuth do Google Drive.')
+        )
+      );
+    }
   });
 }
 

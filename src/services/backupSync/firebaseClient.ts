@@ -28,11 +28,16 @@ export async function getCentralFirebaseAuth(): Promise<Auth> {
       initializeApp({ ...CENTRAL_PROVAS_FIREBASE_CONFIG }, 'central-provas');
   }
   if (!authPromise) {
-    authPromise = import('firebase/auth').then(async ({ getAuth, inMemoryPersistence, setPersistence }) => {
-      const auth = getAuth(app!);
-      await setPersistence(auth, inMemoryPersistence);
-      return auth;
-    });
+    authPromise = import('firebase/auth')
+      .then(async ({ getAuth, inMemoryPersistence, setPersistence }) => {
+        const auth = getAuth(app!);
+        await setPersistence(auth, inMemoryPersistence);
+        return auth;
+      })
+      .catch((error: unknown) => {
+        authPromise = null;
+        throw error;
+      });
   }
   return authPromise;
 }

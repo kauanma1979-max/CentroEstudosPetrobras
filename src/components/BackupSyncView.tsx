@@ -54,7 +54,14 @@ import {
   hasGoogleDriveOAuthConfig,
   requestDriveAccessToken,
 } from '../services/backupSync/googleIdentity';
-import { pickOfficialBackupFile } from '../services/backupSync/googlePicker';
+import {
+  hasGoogleDrivePickerConfig,
+  pickOfficialBackupFile,
+} from '../services/backupSync/googlePicker';
+import {
+  deriveBackupUiControls,
+  deriveSyncStateAfterAuthChange,
+} from '../services/backupSync/uiStateMachine';
 import {
   classifyBackupState,
   isBackupDataEmpty,
@@ -84,6 +91,18 @@ const AUTOSAVE_INTERVAL_MS = BACKUP_AUTOSAVE_INTERVAL_MS;
  */
 const AUTOSAVE_ENABLED = BACKUP_AUTOSAVE_ENABLED;
 
+export interface BackupSyncInitialViewState {
+  authAvailable?: boolean;
+  authLoading?: boolean;
+  userEmail?: string | null;
+  driveAuthorized?: boolean;
+  metadata?: BackupSyncMetadata;
+  busyLabel?: string;
+  syncState?: BackupSyncState;
+  isOnline?: boolean;
+  hasPendingLink?: boolean;
+}
+
 interface BackupSyncViewProps {
   data: BackupSyncData;
   baseQuestions: QuestionRecord[];
@@ -96,6 +115,7 @@ interface BackupSyncViewProps {
   ) => Promise<boolean>;
   onExportManual: () => void;
   onImportManual: () => void;
+  initialViewState?: BackupSyncInitialViewState;
 }
 
 interface PendingConfirmation {
@@ -108,6 +128,7 @@ interface PendingConfirmation {
 
 const STATE_LABELS: Record<BackupSyncState, string> = {
   not_connected: 'NÃO CONECTADO',
+  drive_not_authorized: 'DRIVE NÃO AUTORIZADO',
   not_linked: 'NÃO VINCULADO',
   in_sync: 'SINCRONIZADO',
   local_ahead: 'SINCRONIZAÇÃO PENDENTE',
@@ -148,24 +169,48 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   onApplyData,
   onExportManual,
   onImportManual,
+  initialViewState,
 }) => {
   const [auth, setAuth] = useState<Auth | null>(null);
   const [user, setUser] = useState<User | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [driveAuthorized, setDriveAuthorized] = useState(false);
-  const [isOnline, setIsOnline] = useState(() =>
-    typeof navigator !== 'undefined' ? navigator.onLine : true
+  const [testUserEmail, setTestUserEmail] = useState<string | null>(
+    () => initialViewState?.userEmail ?? null
+  );
+  const [authAvailableOverride] = useState<boolean | undefined>(
+    () => initialViewState?.authAvailable
+  );
+  const [authLoading, setAuthLoading] = useState<boolean>(
+    () => initialViewState?.authLoading ?? true
+  );
+  const [driveAuthorized, setDriveAuthorized] = useState<boolean>(
+    () => initialViewState?.driveAuthorized ?? false
+  );
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    initialViewState?.isOnline !== undefined
+      ? initialViewState.isOnline
+      : typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+        ? navigator.onLine
+        : true
   );
   const [metadata, setMetadata] = useState<BackupSyncMetadata>(() =>
-    readSyncMetadata()
+    initialViewState?.metadata ?? readSyncMetadata()
   );
   const [preservedFields, setPreservedFields] =
     useState<PreservedBackupFields>(createEmptyPreservedFields);
   const [remote, setRemote] = useState<RemoteBackupSnapshot | null>(null);
   const [localHash, setLocalHash] = useState('');
-  const [syncState, setSyncState] = useState<BackupSyncState>('not_connected');
+  const [syncState, setSyncState] = useState<BackupSyncState>(() => {
+    if (initialViewState?.syncState) return initialViewState.syncState;
+    return deriveSyncStateAfterAuthChange({
+      previousState: 'not_connected',
+      isAuthenticated: Boolean(initialViewState?.userEmail),
+      driveAuthorized: Boolean(initialViewState?.driveAuthorized),
+      fileId: initialViewState?.metadata?.fileId ?? null,
+      isOnline: initialViewState?.isOnline ?? true,
+    });
+  });
   const [message, setMessage] = useState('');
-  const [busyLabel, setBusyLabel] = useState('');
+  const [busyLabel, setBusyLabel] = useState(() => initialViewState?.busyLabel ?? '');
   const [nextAutoSyncAt, setNextAutoSyncAt] = useState<number | null>(null);
   const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotSummary[]>([]);
   const [snapshotMessage, setSnapshotMessage] = useState('');
@@ -176,6 +221,19 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   const busyRef = useRef(false);
   const syncNowRef = useRef<(automatic?: boolean) => Promise<void>>(async () => {});
   const hasPendingChangesRef = useRef(false);
+  const metadataFileIdRef = useRef<string | null>(metadata.fileId);
+  const onlineRef = useRef<boolean>(isOnline);
+
+  const isAuthenticated = Boolean(user || testUserEmail);
+  const connectedEmail = user?.email || testUserEmail || null;
+
+  useEffect(() => {
+    metadataFileIdRef.current = metadata.fileId;
+  }, [metadata.fileId]);
+
+  useEffect(() => {
+    onlineRef.current = isOnline;
+  }, [isOnline]);
 
   const refreshSafetySnapshots = useCallback(async () => {
     setLoadingSnapshots(true);
@@ -202,14 +260,18 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       setIsOnline(true);
       setSyncState((prev) => {
         if (prev !== 'offline') return prev;
-        if (!user) return 'not_connected';
-        if (!driveAuthorized) return 'authorization_expired';
-        if (!metadata.fileId) return 'not_linked';
-        return hasPendingChangesRef.current ? 'local_ahead' : 'in_sync';
+        return deriveSyncStateAfterAuthChange({
+          previousState: prev,
+          isAuthenticated,
+          driveAuthorized,
+          fileId: metadata.fileId,
+          isOnline: true,
+          hasPendingChanges: hasPendingChangesRef.current,
+        });
       });
       setMessage((prev) =>
         prev.includes('Sem conexão')
-          ? 'Conexão restabelecida. Clique em "Sincronizar agora" ou aguarde o autosave.'
+          ? 'Conexão restabelecida. Clique em "Sincronizar agora" quando desejar enviar.'
           : prev
       );
     };
@@ -224,7 +286,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [driveAuthorized, metadata.fileId, user]);
+  }, [driveAuthorized, isAuthenticated, metadata.fileId]);
 
   const missingFirebaseConfig = useMemo(() => getFirebaseMissingConfig(), []);
 
@@ -244,15 +306,37 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         const stopListening = await subscribeToCentralAuth(
           instance,
           (nextUser) => {
+            if (!active) return;
             setUser(nextUser);
             if (!nextUser) {
+              setTestUserEmail(null);
               clearDriveAccessToken();
               setDriveAuthorized(false);
+              setPendingLink(null);
+              setPendingConfirm(null);
+              setRemote(null);
+              busyRef.current = false;
+              setBusyLabel('');
               setSyncState('not_connected');
+            } else {
+              setTestUserEmail(null);
+              const hasValidToken = Boolean(getValidDriveAccessToken());
+              setDriveAuthorized(hasValidToken);
+              setSyncState((prev) =>
+                deriveSyncStateAfterAuthChange({
+                  previousState: prev,
+                  isAuthenticated: true,
+                  driveAuthorized: hasValidToken,
+                  fileId: metadataFileIdRef.current,
+                  isOnline: onlineRef.current,
+                  hasPendingChanges: hasPendingChangesRef.current,
+                })
+              );
             }
             setAuthLoading(false);
           },
           (error) => {
+            if (!active) return;
             setMessage(error.message);
             setSyncState('error');
             setAuthLoading(false);
@@ -311,21 +395,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     let active = true;
     void hashBackupData(data, preservedFields)
       .then((hash) => {
-        if (!active) return;
-        setLocalHash(hash);
-        if (metadata.fileId && metadata.lastSyncedDataHash) {
-          if (hash !== metadata.lastSyncedDataHash && syncState === 'in_sync') {
-            setSyncState('local_ahead');
-            setMessage('Há alterações locais que ainda não foram enviadas.');
-          } else if (
-            hash === metadata.lastSyncedDataHash &&
-            syncState === 'local_ahead' &&
-            (!remote || remote.dataHash === hash)
-          ) {
-            setSyncState('in_sync');
-            setMessage('O estado local voltou a coincidir com o último backup sincronizado.');
-          }
-        }
+        if (active) setLocalHash(hash);
       })
       .catch((error: unknown) => {
         if (active) {
@@ -336,7 +406,22 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     return () => {
       active = false;
     };
-  }, [data, metadata.fileId, metadata.lastSyncedDataHash, preservedFields, remote, syncState]);
+  }, [data, preservedFields]);
+
+  useEffect(() => {
+    if (!localHash || !metadata.fileId || !metadata.lastSyncedDataHash) return;
+    if (localHash !== metadata.lastSyncedDataHash && syncState === 'in_sync') {
+      setSyncState('local_ahead');
+      setMessage('Há alterações locais que ainda não foram enviadas.');
+    } else if (
+      localHash === metadata.lastSyncedDataHash &&
+      syncState === 'local_ahead' &&
+      (!remote || remote.dataHash === localHash)
+    ) {
+      setSyncState('in_sync');
+      setMessage('O estado local voltou a coincidir com o último backup sincronizado.');
+    }
+  }, [localHash, metadata.fileId, metadata.lastSyncedDataHash, remote, syncState]);
 
   const loadRemoteForCurrentFile = useCallback(
     async (token: string, fileId: string, metadataForFile: BackupSyncMetadata) => {
@@ -389,7 +474,10 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           automatic,
           deps: {
             getToken: getValidDriveAccessToken,
-            isOnline: () => navigator.onLine,
+            isOnline: () =>
+              typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+                ? navigator.onLine
+                : true,
             readMetadata: readSyncMetadata,
             writeMetadata: writeSyncMetadata,
             saveSnapshot: saveSafetySnapshot,
@@ -467,23 +555,37 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   }, []);
 
   const handleSignIn = async () => {
-    if (!auth) return;
+    if (!auth || busyRef.current) return;
+    busyRef.current = true;
     setBusyLabel('Conectando a conta Google…');
     try {
       await signInWithGoogle(auth);
-      setMessage('Conta Google conectada. Autorize o acesso ao Drive separadamente.');
+      setSyncState((prev) =>
+        deriveSyncStateAfterAuthChange({
+          previousState: prev === 'error' ? 'not_connected' : prev,
+          isAuthenticated: true,
+          driveAuthorized: Boolean(getValidDriveAccessToken()),
+          fileId: metadata.fileId,
+          isOnline,
+          hasPendingChanges: hasPendingChangesRef.current,
+        })
+      );
+      setMessage('Conta Google conectada. Clique em "Autorizar Google Drive" para liberar o acesso ao Drive.');
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Falha no login Google.');
     } finally {
+      busyRef.current = false;
       setBusyLabel('');
     }
   };
 
   const handleDriveAuthorization = async () => {
+    if (!isAuthenticated || !hasGoogleDriveOAuthConfig() || busyRef.current) return;
+    busyRef.current = true;
     setBusyLabel('Aguardando autorização do Drive…');
     let obtainedToken = false;
     try {
-      const token = await requestDriveAccessToken(user?.email || undefined);
+      const token = await requestDriveAccessToken(connectedEmail || undefined);
       obtainedToken = Boolean(token);
       setDriveAuthorized(obtainedToken);
       setSyncState(metadata.fileId ? 'syncing' : 'not_linked');
@@ -492,7 +594,10 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         await loadRemoteForCurrentFile(token, metadata.fileId, metadata);
       }
     } catch (error) {
-      if (!obtainedToken || (error instanceof DriveApiError && error.status === 401)) {
+      if (!obtainedToken) {
+        setDriveAuthorized(false);
+        setSyncState('drive_not_authorized');
+      } else if (error instanceof DriveApiError && error.status === 401) {
         setDriveAuthorized(false);
         setSyncState('authorization_expired');
       } else {
@@ -500,17 +605,21 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       }
       setMessage(error instanceof Error ? error.message : 'Autorização não concluída.');
     } finally {
+      busyRef.current = false;
       setBusyLabel('');
     }
   };
 
   const handleSelectFile = async () => {
+    if (busyRef.current) return;
     const token = getValidDriveAccessToken();
     if (!token) {
+      setDriveAuthorized(false);
       setSyncState('authorization_expired');
       setMessage('Autorize o Drive antes de vincular o arquivo oficial.');
       return;
     }
+    busyRef.current = true;
     setBusyLabel('Abrindo o Google Picker…');
     try {
       const selected = await pickOfficialBackupFile(token);
@@ -537,9 +646,15 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           '). Confirme a vinculação e escolha como proceder; nenhum File ID foi gravado ainda.'
       );
     } catch (error) {
-      setSyncState('error');
+      if (error instanceof DriveApiError && error.status === 401) {
+        setDriveAuthorized(false);
+        setSyncState('authorization_expired');
+      } else {
+        setSyncState('error');
+      }
       setMessage(error instanceof Error ? error.message : 'Falha ao ler o arquivo selecionado.');
     } finally {
+      busyRef.current = false;
       setBusyLabel('');
     }
   };
@@ -547,6 +662,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   const handleCreateOfficialFile = () => {
     const token = getValidDriveAccessToken();
     if (!token) {
+      setDriveAuthorized(false);
       setSyncState('authorization_expired');
       setMessage('Autorize o Drive antes de criar o arquivo oficial.');
       return;
@@ -565,6 +681,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         ' no seu Google Drive. Se existir, a criação será interrompida e você escolherá se deseja vincular sem duplicar; caso contrário, será criado um único arquivo oficial com os dados atuais.',
       confirmLabel: 'Continuar',
       onConfirm: async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusyLabel('Verificando/criando arquivo oficial…');
         setSyncState('syncing');
         try {
@@ -597,6 +715,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
             error instanceof Error ? error.message : 'Falha ao criar o arquivo oficial.'
           );
         } finally {
+          busyRef.current = false;
           setBusyLabel('');
         }
       },
@@ -612,7 +731,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   };
 
   const handleResolvePendingLink = async (decision: PendingLinkDecision) => {
-    if (!pendingLink) return;
+    if (!pendingLink || busyRef.current) return;
     const token = getValidDriveAccessToken();
     if (!token) {
       setDriveAuthorized(false);
@@ -620,6 +739,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       setMessage('Autorize o Google Drive novamente para confirmar a vinculação.');
       return;
     }
+    busyRef.current = true;
     setBusyLabel('Aplicando decisão de vinculação…');
     try {
       const outcome = await confirmPendingFileLink({
@@ -653,6 +773,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         error instanceof Error ? error.message : 'Falha ao confirmar a vinculação do arquivo.'
       );
     } finally {
+      busyRef.current = false;
       setBusyLabel('');
     }
   };
@@ -680,6 +801,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   );
 
   const handleRestoreFromDrive = async () => {
+    if (busyRef.current) return;
     const token = getValidDriveAccessToken();
     if (!token) {
       setDriveAuthorized(false);
@@ -692,6 +814,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       setMessage('Vincule o arquivo oficial antes de restaurar.');
       return;
     }
+    busyRef.current = true;
     setBusyLabel('Lendo e validando o backup do Google Drive…');
     try {
       const latestRemote = await readRemoteSnapshot(
@@ -749,6 +872,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         error instanceof Error ? error.message : 'Falha ao ler/restaurar backup do Drive.'
       );
     } finally {
+      busyRef.current = false;
       setBusyLabel('');
     }
   };
@@ -772,6 +896,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       confirmLabel: 'Aplicar dados do Drive',
       danger: remoteEmpty && !localEmpty,
       onConfirm: async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusyLabel('Criando snapshot e aplicando dados do Drive…');
         try {
           await applyRemoteSnapshotWithSafety(remote);
@@ -779,6 +905,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           setSyncState('error');
           setMessage(error instanceof Error ? error.message : 'Falha ao restaurar do Drive.');
         } finally {
+          busyRef.current = false;
           setBusyLabel('');
         }
       },
@@ -801,6 +928,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         ' registro(s)) vão substituir a versão atual do arquivo oficial no Google Drive. Um snapshot local e uma cópia da versão do Drive serão salvos antes do envio.',
       confirmLabel: 'Enviar dados locais',
       onConfirm: async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
         setBusyLabel('Salvando snapshot e enviando…');
         setSyncState('syncing');
         try {
@@ -841,6 +970,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           }
           setMessage(error instanceof Error ? error.message : 'Falha ao manter os dados locais.');
         } finally {
+          busyRef.current = false;
           setBusyLabel('');
         }
       },
@@ -848,7 +978,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   };
 
   const handleSafeMerge = async () => {
-    if (!remote) return;
+    if (!remote || busyRef.current) return;
     const prepared = prepareSafeMerge(data, preservedFields, remote);
     if (prepared.conflicts.length > 0) {
       setMessage(
@@ -865,6 +995,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       setSyncState('authorization_expired');
       return;
     }
+    busyRef.current = true;
     setBusyLabel('Mesclando os registros sem duplicação…');
     try {
       const applied = await onApplyData(
@@ -908,6 +1039,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       }
       setMessage(error instanceof Error ? error.message : 'Falha ao mesclar os backups.');
     } finally {
+      busyRef.current = false;
       setBusyLabel('');
     }
   };
@@ -916,6 +1048,10 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     clearDriveAccessToken();
     setDriveAuthorized(false);
     setPendingLink(null);
+    setPendingConfirm(null);
+    setRemote(null);
+    busyRef.current = false;
+    setBusyLabel('');
     if (auth) {
       try {
         await disconnectFirebaseUser(auth);
@@ -924,6 +1060,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       }
     }
     setUser(null);
+    setTestUserEmail(null);
     setSyncState('not_connected');
     setMessage('Conta Google desconectada. Os dados locais e o vínculo do arquivo foram mantidos.');
   };
@@ -992,11 +1129,43 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         })
       : 'Aguardando autorização e vínculo do arquivo';
 
+  const uiControls = useMemo(
+    () =>
+      deriveBackupUiControls({
+        firebaseConfigured: isFirebaseConfigured(),
+        authLoading,
+        authAvailable: authAvailableOverride ?? Boolean(auth),
+        isAuthenticated,
+        userEmail: connectedEmail,
+        driveAuthorized,
+        hasDriveOAuthConfig: hasGoogleDriveOAuthConfig(),
+        hasPickerConfig: hasGoogleDrivePickerConfig(),
+        fileId: metadata.fileId,
+        isOnline,
+        busyLabel,
+        hasPendingLink: Boolean(pendingLink) || Boolean(initialViewState?.hasPendingLink),
+        autosaveEnabled: AUTOSAVE_ENABLED,
+      }),
+    [
+      auth,
+      authAvailableOverride,
+      authLoading,
+      busyLabel,
+      connectedEmail,
+      driveAuthorized,
+      initialViewState?.hasPendingLink,
+      isAuthenticated,
+      isOnline,
+      metadata.fileId,
+      pendingLink,
+    ]
+  );
+
   const connectionLabel = !isOnline
     ? 'Offline (sem internet)'
-    : user && driveAuthorized
+    : isAuthenticated && driveAuthorized
       ? 'Conectado (Firebase + Google Drive)'
-      : user
+      : isAuthenticated
         ? 'Conectado ao Google (Drive aguardando autorização)'
         : 'Desconectado';
 
@@ -1008,29 +1177,65 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       ? 'Sim — alterações locais aguardando envio (' + countData(data) + ' registro(s))'
       : 'Não — dados locais em dia com a última sincronização';
 
+  const flowSteps: Array<{ step: 1 | 2 | 3 | 4; label: string }> = [
+    { step: 1, label: 'Login Google' },
+    { step: 2, label: 'Autorizar Drive' },
+    { step: 3, label: 'Arquivo oficial' },
+    { step: 4, label: 'Sincronizar' },
+  ];
+
   return (
     <section className="space-y-5" aria-labelledby="backup-sync-title">
-      <header className="ui-card flex flex-wrap items-start justify-between gap-4 p-5 sm:p-6">
-        <div>
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-primary)]">
-            <Cloud className="h-4 w-4" />
-            Proteção de dados pessoais
+      <header className="ui-card space-y-4 p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-primary)]">
+              <Cloud className="h-4 w-4" />
+              Proteção de dados pessoais
+            </div>
+            <h1 id="backup-sync-title" className="ui-page-title mt-2">
+              BACKUP E SINCRONIZAÇÃO GOOGLE DRIVE
+            </h1>
+            <p className="ui-page-subtitle mt-2 max-w-3xl">
+              Sincronize provas próprias, respostas, desempenho, simulados e marcações de estudo.
+              O banco original do aplicativo fica nos arquivos da aplicação e não é duplicado no backup.
+            </p>
           </div>
-          <h1 id="backup-sync-title" className="ui-page-title mt-2">
-            BACKUP E SINCRONIZAÇÃO GOOGLE DRIVE
-          </h1>
-          <p className="ui-page-subtitle mt-2 max-w-3xl">
-            Sincronize provas próprias, respostas, desempenho, simulados e marcações de estudo.
-            O banco original do aplicativo fica nos arquivos da aplicação e não é duplicado no backup.
-          </p>
+          <div className="text-right">
+            <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Estado atual
+            </div>
+            <div className={'rounded-xl border px-3 py-2 text-xs font-bold tracking-wide ' + statusTone}>
+              {STATE_LABELS[syncState]}
+            </div>
+          </div>
         </div>
-        <div className="text-right">
-          <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            Estado atual
+        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-[var(--text-primary)]">{uiControls.stageTitle}</p>
+            <div className="flex flex-wrap items-center gap-1.5" aria-label="Etapas de configuração do backup">
+              {flowSteps.map(({ step, label }) => {
+                const isDone = uiControls.stageStepNumber > step;
+                const isCurrent = uiControls.stageStepNumber === step;
+                return (
+                  <span
+                    key={step}
+                    className={
+                      'rounded-md border px-2 py-0.5 text-[11px] font-medium ' +
+                      (isDone
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                        : isCurrent
+                          ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-[var(--brand-primary-ink)] font-semibold'
+                          : 'border-[var(--border-subtle)] bg-white text-[var(--text-muted)]')
+                    }
+                  >
+                    {step}. {label}
+                  </span>
+                );
+              })}
+            </div>
           </div>
-          <div className={'rounded-xl border px-3 py-2 text-xs font-bold tracking-wide ' + statusTone}>
-            {STATE_LABELS[syncState]}
-          </div>
+          <p className="mt-1 text-xs text-[var(--text-secondary)]">{uiControls.stageDescription}</p>
         </div>
       </header>
 
@@ -1187,7 +1392,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
             </p>
             <p>
               <span className="font-medium text-[var(--text-primary)]">Conta conectada:</span>{' '}
-              {authLoading ? 'verificando…' : user?.email || 'Nenhuma conta conectada'}
+              {authLoading ? 'verificando…' : connectedEmail || 'Nenhuma conta conectada'}
             </p>
             <p>
               <span className="font-medium text-[var(--text-primary)]">Autorização Drive:</span>{' '}
@@ -1202,13 +1407,18 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               somente memória; não é salvo no navegador
             </p>
           </div>
-          {user ? (
+          {isAuthenticated ? (
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                className="ui-btn-secondary"
+                className={
+                  uiControls.stage === 'estado_2_firebase_conectado_sem_drive'
+                    ? 'ui-btn-primary'
+                    : 'ui-btn-secondary'
+                }
                 onClick={() => void handleDriveAuthorization()}
-                disabled={Boolean(busyLabel) || !hasGoogleDriveOAuthConfig()}
+                disabled={uiControls.controls.authorizeDrive.disabled}
+                title={uiControls.controls.authorizeDrive.reason || undefined}
               >
                 <ShieldCheck className="h-4 w-4" />
                 Autorizar Google Drive
@@ -1217,7 +1427,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
                 type="button"
                 className="ui-btn-secondary"
                 onClick={() => void handleDisconnect()}
-                disabled={Boolean(busyLabel)}
+                disabled={uiControls.controls.disconnect.disabled}
+                title={uiControls.controls.disconnect.reason || undefined}
               >
                 <LogOut className="h-4 w-4" />
                 Desconectar Google
@@ -1228,16 +1439,16 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               type="button"
               className="ui-btn-primary"
               onClick={() => void handleSignIn()}
-              disabled={!auth || authLoading || Boolean(busyLabel)}
+              disabled={uiControls.controls.signIn.disabled}
+              title={uiControls.controls.signIn.reason || undefined}
             >
               <LogIn className="h-4 w-4" />
               Conectar Google
             </button>
           )}
-          {!hasGoogleDriveOAuthConfig() && (
-            <p className="text-xs text-[var(--text-muted)]">
-              Preencha <code className="font-mono">clientId</code> (e campos do Picker) em{' '}
-              <code className="font-mono">src/services/backupSync/driveIntegrationConfig.ts</code> antes de autorizar.
+          {uiControls.sectionHints.account && (
+            <p className="text-xs text-[var(--text-muted)]" role="note">
+              {uiControls.sectionHints.account}
             </p>
           )}
         </article>
@@ -1274,9 +1485,14 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              className="ui-btn-secondary"
+              className={
+                uiControls.stage === 'estado_3_drive_autorizado_sem_arquivo'
+                  ? 'ui-btn-primary'
+                  : 'ui-btn-secondary'
+              }
               onClick={() => void handleSelectFile()}
-              disabled={!driveAuthorized || Boolean(busyLabel) || Boolean(pendingLink)}
+              disabled={uiControls.controls.openPicker.disabled}
+              title={uiControls.controls.openPicker.reason || undefined}
             >
               <Link2 className="h-4 w-4" />
               Vincular arquivo oficial
@@ -1285,12 +1501,18 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               type="button"
               className="ui-btn-secondary"
               onClick={handleCreateOfficialFile}
-              disabled={!driveAuthorized || Boolean(busyLabel) || Boolean(metadata.fileId) || Boolean(pendingLink)}
+              disabled={uiControls.controls.createOfficialFile.disabled}
+              title={uiControls.controls.createOfficialFile.reason || undefined}
             >
               <CloudUpload className="h-4 w-4" />
               Criar arquivo oficial
             </button>
           </div>
+          {uiControls.sectionHints.file && (
+            <p className="text-xs text-[var(--text-muted)]" role="note">
+              {uiControls.sectionHints.file}
+            </p>
+          )}
         </article>
       </div>
 
@@ -1313,7 +1535,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               type="button"
               className="ui-btn-primary"
               onClick={() => void syncNow(false)}
-              disabled={!driveAuthorized || !metadata.fileId || Boolean(busyLabel)}
+              disabled={uiControls.controls.syncManual.disabled}
+              title={uiControls.controls.syncManual.reason || undefined}
             >
               <RefreshCw className="h-4 w-4" />
               Sincronizar agora
@@ -1322,7 +1545,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               type="button"
               className="ui-btn-secondary"
               onClick={() => void handleRestoreFromDrive()}
-              disabled={!driveAuthorized || !metadata.fileId || Boolean(busyLabel)}
+              disabled={uiControls.controls.restoreFromDrive.disabled}
+              title={uiControls.controls.restoreFromDrive.reason || undefined}
             >
               <CloudDownload className="h-4 w-4" />
               Restaurar backup
@@ -1331,6 +1555,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               type="button"
               className="ui-btn-secondary"
               onClick={() => {
+                if (busyRef.current) return;
                 const token = getValidDriveAccessToken();
                 if (!token) {
                   setDriveAuthorized(false);
@@ -1342,6 +1567,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
                   setSyncState('not_linked');
                   return;
                 }
+                busyRef.current = true;
                 setBusyLabel('Consultando a versão remota…');
                 void loadRemoteForCurrentFile(token, metadata.fileId, metadata)
                   .catch((error: unknown) => {
@@ -1353,14 +1579,23 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
                     }
                     setMessage(error instanceof Error ? error.message : 'Falha ao consultar o Drive.');
                   })
-                  .finally(() => setBusyLabel(''));
+                  .finally(() => {
+                    busyRef.current = false;
+                    setBusyLabel('');
+                  });
               }}
-              disabled={!driveAuthorized || !metadata.fileId || Boolean(busyLabel)}
+              disabled={uiControls.controls.checkUpdates.disabled}
+              title={uiControls.controls.checkUpdates.reason || undefined}
             >
               Conferir atualizações
             </button>
           </div>
         </div>
+        {uiControls.sectionHints.sync && (
+          <p className="text-xs text-[var(--text-muted)]" role="note">
+            {uiControls.sectionHints.sync}
+          </p>
+        )}
 
         {(syncState === 'remote_ahead' || syncState === 'conflict') && remote && (
           <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4">

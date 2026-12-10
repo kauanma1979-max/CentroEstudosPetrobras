@@ -45,6 +45,7 @@ export interface BackupEnvelopeV2 {
 
 export type BackupSyncState =
   | 'not_connected'
+  | 'drive_not_authorized'
   | 'not_linked'
   | 'in_sync'
   | 'local_ahead'
