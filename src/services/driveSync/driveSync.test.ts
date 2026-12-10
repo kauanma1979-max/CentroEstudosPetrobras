@@ -23,10 +23,13 @@ import {
 import {
   GooglePickerError,
   openOfficialBackupPicker,
+  validateSelectedJsonBackupFile,
   validateSelectedOfficialFile,
 } from './googlePicker';
 import {
   DriveApiError,
+  executeSafeBackupRenameAndVerify,
+  inspectBackupCandidateForRename,
   readOfficialBackupFromDrive,
   type FetchLike,
 } from './driveApi';
@@ -561,5 +564,189 @@ test('backupService validates envelope, canonical SHA-256, and summarizes all 7 
     (err: unknown) =>
       err instanceof BackupValidationError &&
       err.code === 'MISSING_DATA_STRUCTURE'
+  );
+});
+
+test('validateSelectedJsonBackupFile accepts legacy .json backups and rejects folders or non-json files', () => {
+  const accepted = validateSelectedJsonBackupFile({
+    id: 'legacy-id-1',
+    name: 'backup_central_antigo.json',
+    mimeType: 'application/json',
+  });
+  assert.equal(accepted.fileId, 'legacy-id-1');
+  assert.equal(accepted.fileName, 'backup_central_antigo.json');
+
+  assert.throws(
+    () =>
+      validateSelectedJsonBackupFile({
+        id: 'folder-1',
+        name: 'Meus Backups',
+        mimeType: 'application/vnd.google-apps.folder',
+      }),
+    (err: unknown) =>
+      err instanceof GooglePickerError && err.code === 'INVALID_SELECTION'
+  );
+
+  assert.throws(
+    () =>
+      validateSelectedJsonBackupFile({
+        id: 'doc-1',
+        name: 'resumo.pdf',
+        mimeType: 'application/pdf',
+      }),
+    (err: unknown) =>
+      err instanceof GooglePickerError && err.code === 'INVALID_FILENAME'
+  );
+});
+
+test('inspectBackupCandidateForRename and executeSafeBackupRenameAndVerify preserve File ID and JSON content with metadata-only PATCH', async () => {
+  const data = makeValidBackupData();
+  const sha256 = await computeBackupDataSha256(data);
+  const originalJsonText = JSON.stringify({
+    app: 'central-de-provas',
+    schemaVersion: 1,
+    revision: 7,
+    updatedAt: '2026-12-10T10:05:00.000Z',
+    installationId: 'inst-legacy',
+    sha256,
+    data,
+  });
+
+  let remoteName = 'backup_petrobras_antigo.json';
+  const calls: Array<{ method: string; url: string; body?: string }> = [];
+
+  const mockFetch: FetchLike = async (url, init) => {
+    const method = init?.method ?? 'GET';
+    const bodyText = typeof init?.body === 'string' ? init.body : undefined;
+    calls.push({ method, url, body: bodyText });
+
+    if (method === 'PATCH' && url.includes('/drive/v3/files/legacy-file-777')) {
+      const parsedBody = JSON.parse(bodyText ?? '{}') as Record<string, unknown>;
+      assert.deepEqual(Object.keys(parsedBody), ['name']);
+      remoteName = String(parsedBody.name ?? '');
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          id: 'legacy-file-777',
+          name: remoteName,
+          mimeType: 'application/json',
+          size: String(originalJsonText.length),
+          modifiedTime: '2026-12-10T12:25:00.000Z',
+          trashed: false,
+        }),
+        text: async () => '',
+      };
+    }
+
+    if (url.includes('?q=')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          files:
+            remoteName === OFFICIAL_BACKUP_FILENAME
+              ? [
+                  {
+                    id: 'legacy-file-777',
+                    name: OFFICIAL_BACKUP_FILENAME,
+                    mimeType: 'application/json',
+                    size: String(originalJsonText.length),
+                    modifiedTime: '2026-12-10T12:25:00.000Z',
+                    trashed: false,
+                  },
+                ]
+              : [],
+        }),
+        text: async () => '',
+      };
+    }
+
+    if (url.includes('alt=media')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => JSON.parse(originalJsonText),
+        text: async () => originalJsonText,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => ({
+        id: 'legacy-file-777',
+        name: remoteName,
+        mimeType: 'application/json',
+        size: String(originalJsonText.length),
+        modifiedTime: '2026-12-10T12:00:00.000Z',
+        trashed: false,
+      }),
+      text: async () => '',
+    };
+  };
+
+  // Step 1: Inspection is strictly read-only (GET only)
+  const candidate = await inspectBackupCandidateForRename(
+    'legacy-file-777',
+    'token-xyz',
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(candidate.metadata.id, 'legacy-file-777');
+  assert.equal(candidate.metadata.name, 'backup_petrobras_antigo.json');
+  assert.equal(candidate.alreadyOfficialName, false);
+  assert.equal(candidate.existingOfficialMatches.length, 0);
+  assert.equal(candidate.validationSummary?.totalItemsCount, 4);
+  assert.ok(calls.every((c) => c.method === 'GET'));
+
+  // Step 2: Explicit rename executes ONLY 1 metadata-only PATCH and verifies via subsequent GETs
+  calls.length = 0;
+  const result = await executeSafeBackupRenameAndVerify(candidate, 'token-xyz', {
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(result.oldName, 'backup_petrobras_antigo.json');
+  assert.equal(result.newName, OFFICIAL_BACKUP_FILENAME);
+  assert.equal(result.fileIdBefore, 'legacy-file-777');
+  assert.equal(result.fileIdAfter, 'legacy-file-777');
+  assert.equal(result.contentIdentical, true);
+  assert.equal(result.beforeRawSha256, result.afterRawSha256);
+  assert.equal(result.afterValidation?.summary.totalItemsCount, 4);
+
+  const patchCalls = calls.filter((c) => c.method === 'PATCH');
+  assert.equal(patchCalls.length, 1);
+  assert.equal(
+    patchCalls[0]?.body,
+    JSON.stringify({ name: OFFICIAL_BACKUP_FILENAME })
+  );
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['PATCH', 'GET', 'GET']
+  );
+
+  // Step 3: Integrity mismatch after PATCH fails strictly
+  const tamperedFetch: FetchLike = async (url, init) => {
+    if ((init?.method ?? 'GET') === 'GET' && url.includes('alt=media')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({}),
+        text: async () => '{"corrupted":true}',
+      };
+    }
+    return mockFetch(url, init);
+  };
+  await assert.rejects(
+    () =>
+      executeSafeBackupRenameAndVerify(candidate, 'token-xyz', {
+        fetchImpl: tamperedFetch,
+      }),
+    (err: unknown) =>
+      err instanceof DriveApiError && err.code === 'INTEGRITY_MISMATCH'
   );
 });

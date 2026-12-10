@@ -462,6 +462,68 @@ export function validateSelectedOfficialFile(
   };
 }
 
+export function validateSelectedJsonBackupFile(
+  doc: { id?: string; name?: string; mimeType?: string } | null | undefined
+): DriveSelectedFileMetadata {
+  if (!doc || !doc.id || !doc.id.trim()) {
+    throw new GooglePickerError(
+      'INVALID_SELECTION',
+      'Nenhum arquivo válido com File ID foi selecionado no Google Picker.',
+      {
+        stage: 'Validação do arquivo selecionado',
+        technicalMessage: 'O documento retornado pelo Google Picker não contém id válido.',
+        guidance: 'Abra o seletor novamente e escolha o arquivo JSON antigo de backup.',
+      }
+    );
+  }
+  const selectedName = (doc.name ?? '').trim();
+  if (!selectedName) {
+    throw new GooglePickerError(
+      'INVALID_FILENAME',
+      'O arquivo selecionado não possui nome válido.',
+      {
+        stage: 'Validação do arquivo JSON antigo',
+        technicalMessage: 'Campo name vazio no documento retornado pelo Google Picker.',
+        guidance: 'Selecione o arquivo JSON de backup existente no Google Drive.',
+      }
+    );
+  }
+  const mime = (doc.mimeType ?? '').toLowerCase();
+  if (mime === 'application/vnd.google-apps.folder') {
+    throw new GooglePickerError(
+      'INVALID_SELECTION',
+      `O item "${selectedName}" é uma pasta. Selecione um arquivo JSON de backup.`,
+      {
+        stage: 'Validação do arquivo JSON antigo',
+        technicalMessage: `MIME type de pasta (${mime}) não é um arquivo de backup.`,
+        guidance: 'Abra a pasta e selecione o arquivo .json do backup.',
+      }
+    );
+  }
+  const looksLikeJson =
+    selectedName.toLowerCase().endsWith('.json') ||
+    mime === 'application/json' ||
+    mime === 'text/json';
+  if (!looksLikeJson) {
+    throw new GooglePickerError(
+      'INVALID_FILENAME',
+      `Arquivo inválido selecionado ("${selectedName}"). Selecione um arquivo de backup em formato JSON (.json).`,
+      {
+        stage: 'Validação do formato do arquivo antigo',
+        technicalMessage: `Arquivo "${selectedName}" (mimeType: ${mime || 'desconhecido'}) não aparenta ser .json.`,
+        guidance: 'Selecione o arquivo .json antigo correspondente ao backup da Central de Provas.',
+      }
+    );
+  }
+
+  return {
+    fileId: doc.id.trim(),
+    fileName: selectedName,
+    mimeType: doc.mimeType,
+    linkedAt: new Date().toISOString(),
+  };
+}
+
 function extractCallbackAction(
   data: PickerCallbackData,
   pickerNs: GooglePickerNamespace
@@ -506,10 +568,16 @@ function computeClampedPickerSize(): { width: number; height: number } | null {
   return { width, height };
 }
 
-export async function openOfficialBackupPicker(options: {
+async function runGooglePickerSelection(options: {
   accessToken: string;
   config?: DriveIntegrationConfig;
   modalLoadTimeoutMs?: number;
+  title: string;
+  query?: string;
+  validator: (
+    doc: { id?: string; name?: string; mimeType?: string } | undefined,
+    config: DriveIntegrationConfig
+  ) => DriveSelectedFileMetadata;
 }): Promise<DriveSelectedFileMetadata> {
   const config = options.config ?? GOOGLE_DRIVE_CONFIG;
   const token = options.accessToken.trim();
@@ -549,7 +617,7 @@ export async function openOfficialBackupPicker(options: {
         stage: 'Verificação de ambiente (iframe do Preview)',
         technicalMessage: `Iframe aninhado detectado (frame: ${frameCtx.frameOrigin || 'desconhecido'}, topo: ${ancestorLabel}). O servidor docs.google.com/picker emite CSP frame-ancestors de origem única e não aceita cadeia com duas origens distintas, fazendo o overlay branco do Picker cobrir o preview.`,
         guidance:
-          'Clique em "Abrir aplicação em nova aba" (ou acesse http://localhost:3000 diretamente fora do iframe) e clique em "Selecionar backup no Drive".',
+          'Clique em "Abrir aplicação em nova aba" (ou acesse http://localhost:3000 diretamente fora do iframe) e tente novamente.',
       }
     );
   }
@@ -631,9 +699,10 @@ export async function openOfficialBackupPicker(options: {
     };
 
     try {
-      const docsView = new pickerNs.DocsView(pickerNs.ViewId.DOCS)
-        .setIncludeFolders(true)
-        .setQuery(config.officialFileName);
+      const docsView = new pickerNs.DocsView(pickerNs.ViewId.DOCS).setIncludeFolders(true);
+      if (options.query) {
+        docsView.setQuery(options.query);
+      }
 
       if (typeof docsView.setSelectFolderEnabled === 'function') {
         docsView.setSelectFolderEnabled(false);
@@ -644,7 +713,7 @@ export async function openOfficialBackupPicker(options: {
         .setOAuthToken(token)
         .setDeveloperKey(config.pickerApiKey.trim())
         .setAppId(config.projectNumber.trim())
-        .setTitle(`Selecionar ${config.officialFileName}`);
+        .setTitle(options.title);
 
       const origin = getPickerHostOrigin();
       if (origin && typeof builder.setOrigin === 'function') {
@@ -676,7 +745,7 @@ export async function openOfficialBackupPicker(options: {
                 {
                   stage: 'Interação com o modal Google Picker',
                   technicalMessage: 'Usuário fechou ou cancelou o seletor Google Picker.',
-                  guidance: 'Quando desejar, clique novamente em "Selecionar backup no Drive".',
+                  guidance: 'Quando desejar, abra o seletor novamente.',
                 }
               )
             );
@@ -707,10 +776,7 @@ export async function openOfficialBackupPicker(options: {
           pickerLoaded = true;
           try {
             const firstDoc = extractFirstPickedDoc(data, pickerNs);
-            const validated = validateSelectedOfficialFile(
-              firstDoc,
-              config.officialFileName
-            );
+            const validated = options.validator(firstDoc, config);
             finishResolve(validated);
           } catch (err) {
             finishReject(err);
@@ -757,6 +823,36 @@ export async function openOfficialBackupPicker(options: {
         )
       );
     }
+  });
+}
+
+export async function openOfficialBackupPicker(options: {
+  accessToken: string;
+  config?: DriveIntegrationConfig;
+  modalLoadTimeoutMs?: number;
+}): Promise<DriveSelectedFileMetadata> {
+  const config = options.config ?? GOOGLE_DRIVE_CONFIG;
+  return runGooglePickerSelection({
+    accessToken: options.accessToken,
+    config,
+    modalLoadTimeoutMs: options.modalLoadTimeoutMs,
+    title: `Selecionar ${config.officialFileName}`,
+    query: config.officialFileName,
+    validator: (doc, cfg) => validateSelectedOfficialFile(doc, cfg.officialFileName),
+  });
+}
+
+export async function openLegacyBackupPicker(options: {
+  accessToken: string;
+  config?: DriveIntegrationConfig;
+  modalLoadTimeoutMs?: number;
+}): Promise<DriveSelectedFileMetadata> {
+  return runGooglePickerSelection({
+    accessToken: options.accessToken,
+    config: options.config,
+    modalLoadTimeoutMs: options.modalLoadTimeoutMs,
+    title: 'Selecionar arquivo JSON de backup antigo no Drive',
+    validator: (doc) => validateSelectedJsonBackupFile(doc),
   });
 }
 

@@ -102,3 +102,27 @@ export interface BackupValidationResult {
   summary: BackupStructureSummary;
   warnings: string[];
 }
+
+export interface DriveBackupRenameCandidate {
+  metadata: DriveRemoteFileMetadata;
+  rawText: string;
+  rawSha256: string;
+  existingOfficialMatches: DriveRemoteFileMetadata[];
+  validationSummary?: BackupStructureSummary;
+  alreadyOfficialName: boolean;
+  inspectedAt: string;
+}
+
+export interface DriveBackupRenameResult {
+  oldName: string;
+  newName: string;
+  fileIdBefore: string;
+  fileIdAfter: string;
+  beforeMetadata: DriveRemoteFileMetadata;
+  afterMetadata: DriveRemoteFileMetadata;
+  beforeRawSha256: string;
+  afterRawSha256: string;
+  contentIdentical: boolean;
+  completedAt: string;
+  afterValidation: BackupValidationResult | null;
+}

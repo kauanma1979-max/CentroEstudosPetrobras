@@ -1,6 +1,7 @@
 import React, { Component, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   Check,
   CheckCircle2,
   Copy,
@@ -32,14 +33,22 @@ import {
   cleanupPickerOverlay,
   clearLinkedDriveFileMeta,
   detectCrossOriginFrameContext,
+  openLegacyBackupPicker,
   openOfficialBackupPicker,
   readLinkedDriveFileMeta,
   saveLinkedDriveFileMeta,
 } from '../services/driveSync/googlePicker';
-import { DriveApiError, readOfficialBackupFromDrive } from '../services/driveSync/driveApi';
+import {
+  DriveApiError,
+  executeSafeBackupRenameAndVerify,
+  inspectBackupCandidateForRename,
+  readOfficialBackupFromDrive,
+} from '../services/driveSync/driveApi';
 import { validateAndSummarizeBackup } from '../services/driveSync/backupService';
 import type {
   BackupValidationResult,
+  DriveBackupRenameCandidate,
+  DriveBackupRenameResult,
   DriveRemoteFileMetadata,
   DriveSelectedFileMetadata,
   GoogleAuthStateSnapshot,
@@ -166,7 +175,7 @@ function BackupSyncViewContent() {
     useState<BackupValidationResult | null>(null);
 
   const [busyAction, setBusyAction] = useState<
-    'auth' | 'picker' | 'read' | null
+    'auth' | 'picker' | 'read' | 'legacy-inspect' | 'rename' | null
   >(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'info';
@@ -174,6 +183,12 @@ function BackupSyncViewContent() {
   } | null>(null);
   const [pickerDiagnostic, setPickerDiagnostic] =
     useState<PickerDiagnosticState | null>(null);
+  const [renameCandidate, setRenameCandidate] =
+    useState<DriveBackupRenameCandidate | null>(null);
+  const [renameConfirmed, setRenameConfirmed] = useState(false);
+  const [conflictConfirmed, setConflictConfirmed] = useState(false);
+  const [renameResult, setRenameResult] =
+    useState<DriveBackupRenameResult | null>(null);
   const [originCopied, setOriginCopied] = useState(false);
 
   const oauthConfigured = hasGoogleOAuthConfig(GOOGLE_DRIVE_CONFIG);
@@ -410,6 +425,179 @@ function BackupSyncViewContent() {
           err instanceof Error
             ? err.message
             : 'Falha ao ler e validar o arquivo de backup no Google Drive.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSelectLegacyBackupForRename = async () => {
+    const token = getActiveAccessToken();
+    if (!token) {
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'error',
+        message:
+          'Autorização ausente ou expirada. Conecte sua conta Google antes de localizar o arquivo antigo.',
+      });
+      return;
+    }
+
+    setBusyAction('legacy-inspect');
+    setFeedback(null);
+    setPickerDiagnostic(null);
+    setRenameCandidate(null);
+    setRenameConfirmed(false);
+    setConflictConfirmed(false);
+    setRenameResult(null);
+
+    try {
+      const selected = await openLegacyBackupPicker({ accessToken: token });
+      const candidate = await inspectBackupCandidateForRename(selected.fileId, token);
+      setRenameCandidate(candidate);
+
+      if (candidate.alreadyOfficialName) {
+        setFeedback({
+          type: 'info',
+          message: `O arquivo selecionado ("${candidate.metadata.name}") já está com o nome oficial. Nenhuma renomeação é necessária.`,
+        });
+      } else if (candidate.existingOfficialMatches.length > 0) {
+        setFeedback({
+          type: 'error',
+          message: `Atenção: já existe outro arquivo chamado "${OFFICIAL_BACKUP_FILENAME}" no Drive. Revise os candidatos antes de confirmar qualquer alteração.`,
+        });
+      } else {
+        setFeedback({
+          type: 'info',
+          message: `Arquivo antigo "${candidate.metadata.name}" inspecionado (File ID ${candidate.metadata.id}). Revise os dados abaixo e confirme explicitamente antes de renomear.`,
+        });
+      }
+    } catch (err) {
+      if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
+        setAuthState(getAuthStateSnapshot());
+      }
+      if (err instanceof GooglePickerError) {
+        if (err.code === 'CANCELLED') {
+          setFeedback({ type: 'info', message: err.message });
+        } else {
+          setPickerDiagnostic({
+            stage: err.stage,
+            code: err.code,
+            technicalMessage: err.technicalMessage,
+            guidance: err.guidance,
+          });
+          setFeedback({ type: 'error', message: err.message });
+        }
+      } else {
+        setFeedback({
+          type: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Falha ao localizar ou inspecionar o arquivo JSON antigo no Google Drive.',
+        });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLinkExistingOfficialCandidate = (match: DriveRemoteFileMetadata) => {
+    const linkedMeta: DriveSelectedFileMetadata = {
+      fileId: match.id,
+      fileName: match.name,
+      mimeType: match.mimeType,
+      linkedAt: new Date().toISOString(),
+    };
+    saveLinkedDriveFileMeta(linkedMeta);
+    setLinkedFile(linkedMeta);
+    setRemoteMeta(match);
+    setValidationResult(null);
+    setRenameCandidate(null);
+    setRenameConfirmed(false);
+    setConflictConfirmed(false);
+    setFeedback({
+      type: 'success',
+      message: `Vínculo local atualizado para o arquivo oficial já existente "${match.name}" (File ID ${match.id}). Nenhuma alteração foi feita no Drive.`,
+    });
+  };
+
+  const handleCancelRename = () => {
+    setRenameCandidate(null);
+    setRenameConfirmed(false);
+    setConflictConfirmed(false);
+    setFeedback({
+      type: 'info',
+      message:
+        'Regularização de nome cancelada antes de qualquer alteração no Google Drive.',
+    });
+  };
+
+  const handleConfirmRename = async () => {
+    if (!renameCandidate) return;
+    if (!renameConfirmed) {
+      setFeedback({
+        type: 'error',
+        message: 'Marque a confirmação explícita antes de executar a renomeação.',
+      });
+      return;
+    }
+    if (renameCandidate.existingOfficialMatches.length > 0 && !conflictConfirmed) {
+      setFeedback({
+        type: 'error',
+        message:
+          'Há conflito com outro arquivo oficial no Drive. Confirme explicitamente o risco de nome duplicado ou vincule o arquivo oficial existente.',
+      });
+      return;
+    }
+
+    const token = getActiveAccessToken();
+    if (!token) {
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'error',
+        message:
+          'Token de acesso ausente ou expirado. Conecte sua conta Google novamente antes de renomear.',
+      });
+      return;
+    }
+
+    setBusyAction('rename');
+    setFeedback(null);
+    try {
+      const result = await executeSafeBackupRenameAndVerify(renameCandidate, token);
+      setRenameResult(result);
+      setRenameCandidate(null);
+      setRenameConfirmed(false);
+      setConflictConfirmed(false);
+
+      const updatedLink: DriveSelectedFileMetadata = {
+        fileId: result.fileIdAfter,
+        fileName: result.newName,
+        mimeType: result.afterMetadata.mimeType,
+        linkedAt: result.completedAt,
+      };
+      saveLinkedDriveFileMeta(updatedLink);
+      setLinkedFile(updatedLink);
+      setRemoteMeta(result.afterMetadata);
+      if (result.afterValidation) {
+        setValidationResult(result.afterValidation);
+      }
+
+      setFeedback({
+        type: 'success',
+        message: `Arquivo renomeado de "${result.oldName}" para "${result.newName}" com mesmo File ID e conteúdo JSON 100% preservado.`,
+      });
+    } catch (err) {
+      if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
+        setAuthState(getAuthStateSnapshot());
+      }
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao renomear ou validar o arquivo no Google Drive.',
       });
     } finally {
       setBusyAction(null);
@@ -904,6 +1092,322 @@ function BackupSyncViewContent() {
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+      </section>
+
+      {/* Card 4: Regularização opcional do nome de backup antigo no Drive */}
+      <section className="ui-card p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+          <div>
+            <h2 className="ui-section-title">
+              4. Regularizar nome de backup antigo no Google Drive
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              Localiza um arquivo JSON antigo pelo Google Picker, inspeciona metadados e
+              hash SHA-256 original, verifica duplicidades e só renomeia o campo{' '}
+              <code className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 font-mono">
+                name
+              </code>{' '}
+              via{' '}
+              <code className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 font-mono">
+                PATCH
+              </code>{' '}
+              após sua confirmação explícita.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleSelectLegacyBackupForRename()}
+            disabled={!authState.connected || !pickerConfigured || busyAction !== null}
+            className="ui-btn-secondary"
+          >
+            {busyAction === 'legacy-inspect' ? (
+              <RefreshCw className="h-4 w-4 animate-spin" />
+            ) : (
+              <FolderSearch className="h-4 w-4" />
+            )}
+            <span>Localizar backup antigo no Drive</span>
+          </button>
+        </div>
+
+        {!renameCandidate && !renameResult && (
+          <div className="py-6 text-xs leading-relaxed text-[var(--text-muted)]">
+            Use esta ferramenta apenas se o seu backup no Google Drive ainda estiver com
+            um nome antigo. Nenhuma alteração é feita sem confirmação prévia: o conteúdo
+            JSON, permissões e File ID originais são integralmente preservados.
+          </div>
+        )}
+
+        {renameCandidate && (
+          <div className="mt-5 space-y-4">
+            <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface-subtle)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Inspeção prévia do arquivo selecionado (nenhuma alteração aplicada)
+                </h3>
+                <span className="font-mono text-xs text-[var(--text-muted)]">
+                  Inspecionado em {formatDateTime(renameCandidate.inspectedAt)}
+                </span>
+              </div>
+
+              <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <dt className="text-[var(--text-muted)]">Nome atual no Drive</dt>
+                  <dd className="mt-1 break-all font-mono font-semibold text-[var(--text-primary)]">
+                    {renameCandidate.metadata.name}
+                  </dd>
+                </div>
+
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <dt className="text-[var(--text-muted)]">Novo nome oficial</dt>
+                  <dd className="mt-1 flex items-center gap-1.5 break-all font-mono font-semibold text-[var(--status-success)]">
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                    <span>{OFFICIAL_BACKUP_FILENAME}</span>
+                  </dd>
+                </div>
+
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <dt className="text-[var(--text-muted)]">File ID original (preservado)</dt>
+                  <dd className="mt-1 break-all font-mono text-[var(--text-secondary)]">
+                    {renameCandidate.metadata.id}
+                  </dd>
+                </div>
+
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <dt className="text-[var(--text-muted)]">Tamanho / Tipo MIME</dt>
+                  <dd className="mt-1 font-mono text-[var(--text-secondary)]">
+                    {formatBytes(renameCandidate.metadata.size)} ·{' '}
+                    {renameCandidate.metadata.mimeType || 'Não informado'}
+                  </dd>
+                </div>
+
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <dt className="text-[var(--text-muted)]">Última modificação no Drive</dt>
+                  <dd className="mt-1 font-medium text-[var(--text-primary)] tabular-nums">
+                    {formatDateTime(renameCandidate.metadata.modifiedTime)}
+                  </dd>
+                </div>
+
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                  <dt className="text-[var(--text-muted)]">
+                    SHA-256 do conteúdo JSON original
+                  </dt>
+                  <dd
+                    className="mt-1 truncate font-mono text-[11px] text-[var(--text-secondary)]"
+                    title={renameCandidate.rawSha256}
+                  >
+                    {renameCandidate.rawSha256}
+                  </dd>
+                </div>
+              </dl>
+
+              {renameCandidate.validationSummary ? (
+                <div className="mt-3 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] px-3 py-2 text-xs text-[var(--status-success)]">
+                  Estrutura Central de Provas validada antes da renomeação:{' '}
+                  <strong>{renameCandidate.validationSummary.totalItemsCount}</strong>{' '}
+                  registro(s) distribuídos nas 7 coleções.
+                </div>
+              ) : (
+                <div className="mt-3 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-xs text-[var(--status-warning)]">
+                  O arquivo é um JSON válido, mas não corresponde ao envelope v1 atual.
+                  A renomeação preserva o conteúdo exatamente como está, byte a byte.
+                </div>
+              )}
+
+              {/* Verificação de existência prévia do nome oficial */}
+              {renameCandidate.existingOfficialMatches.length === 0 ? (
+                <div className="mt-3 rounded-lg border border-[var(--status-info-border)] bg-[var(--status-info-bg)] px-3 py-2 text-xs text-[var(--status-info)]">
+                  Nenhum outro arquivo chamado{' '}
+                  <span className="font-mono font-semibold">{OFFICIAL_BACKUP_FILENAME}</span>{' '}
+                  foi localizado no escopo atual.
+                </div>
+              ) : (
+                <div className="mt-3 space-y-2 rounded-lg border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-3 text-xs text-[var(--status-error)]">
+                  <p className="font-semibold">
+                    Operação interrompida para confirmação: já existe(m){' '}
+                    {renameCandidate.existingOfficialMatches.length} arquivo(s) com o nome{' '}
+                    <span className="font-mono">{OFFICIAL_BACKUP_FILENAME}</span> no Drive:
+                  </p>
+                  <ul className="space-y-1.5">
+                    {renameCandidate.existingOfficialMatches.map((match) => (
+                      <li
+                        key={match.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--status-error-border)] bg-white/90 px-2.5 py-2 text-[var(--text-primary)]"
+                      >
+                        <div className="min-w-0 font-mono text-[11px]">
+                          <span className="font-semibold">{match.name}</span> · ID:{' '}
+                          {match.id} · {formatBytes(match.size)} · Modificado em{' '}
+                          {formatDateTime(match.modifiedTime)}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleLinkExistingOfficialCandidate(match)}
+                          className="ui-btn-secondary shrink-0"
+                        >
+                          <span>Usar este arquivo oficial</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 pt-1 text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={conflictConfirmed}
+                      onChange={(e) => setConflictConfirmed(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-[var(--brand-primary)]"
+                    />
+                    <span>
+                      Confirmo que verifiquei os candidatos acima e ainda assim quero
+                      renomear o arquivo selecionado ({renameCandidate.metadata.id}) para{' '}
+                      <span className="font-mono">{OFFICIAL_BACKUP_FILENAME}</span>.
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {renameCandidate.alreadyOfficialName ? (
+                <div className="mt-4 flex flex-wrap items-center gap-2.5 border-t border-[var(--border-subtle)] pt-4">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleLinkExistingOfficialCandidate(renameCandidate.metadata)
+                    }
+                    className="ui-btn-primary"
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    <span>Apenas vincular este File ID</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelRename}
+                    className="ui-btn-secondary"
+                  >
+                    <span>Fechar</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-4 space-y-3 border-t border-[var(--border-subtle)] pt-4">
+                  <label className="flex cursor-pointer items-start gap-2.5 text-xs text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={renameConfirmed}
+                      onChange={(e) => setRenameConfirmed(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-[var(--brand-primary)]"
+                    />
+                    <span>
+                      Confirmo que o arquivo acima ({renameCandidate.metadata.name}) é o
+                      backup correto e autorizo executar somente{' '}
+                      <code className="rounded bg-white px-1 py-0.5 font-mono">
+                        PATCH /drive/v3/files/{renameCandidate.metadata.id}
+                      </code>{' '}
+                      alterando apenas o campo{' '}
+                      <code className="rounded bg-white px-1 py-0.5 font-mono">name</code>{' '}
+                      para{' '}
+                      <span className="font-mono font-semibold">
+                        {OFFICIAL_BACKUP_FILENAME}
+                      </span>
+                      , sem alterar o conteúdo JSON.
+                    </span>
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleConfirmRename()}
+                      disabled={
+                        !renameConfirmed ||
+                        (renameCandidate.existingOfficialMatches.length > 0 &&
+                          !conflictConfirmed) ||
+                        busyAction !== null
+                      }
+                      className="ui-btn-primary"
+                    >
+                      {busyAction === 'rename' ? (
+                        <RefreshCw className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4" />
+                      )}
+                      <span>
+                        Confirmar renomeação para {OFFICIAL_BACKUP_FILENAME}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleCancelRename}
+                      disabled={busyAction !== null}
+                      className="ui-btn-secondary"
+                    >
+                      <span>Cancelar</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {renameResult && (
+          <div className="mt-5 rounded-xl border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-success-border)] pb-3">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-5 w-5 text-[var(--status-success)]" />
+                <h3 className="text-sm font-semibold text-[var(--status-success)]">
+                  Regularização concluída e verificada pós-renomeação
+                </h3>
+              </div>
+              <span className="font-mono text-xs text-[var(--text-secondary)]">
+                {formatDateTime(renameResult.completedAt)}
+              </span>
+            </div>
+
+            <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
+              <div className="rounded-lg border border-[var(--status-success-border)] bg-white p-3">
+                <dt className="text-[var(--text-muted)]">Nome antigo → Nome novo</dt>
+                <dd className="mt-1 break-all font-mono text-[var(--text-primary)]">
+                  <span className="line-through opacity-75">{renameResult.oldName}</span>{' '}
+                  →{' '}
+                  <strong className="text-[var(--status-success)]">
+                    {renameResult.newName}
+                  </strong>
+                </dd>
+              </div>
+
+              <div className="rounded-lg border border-[var(--status-success-border)] bg-white p-3">
+                <dt className="text-[var(--text-muted)]">File ID antes e depois</dt>
+                <dd className="mt-1 break-all font-mono text-[var(--text-primary)]">
+                  {renameResult.fileIdBefore} (
+                  {renameResult.fileIdBefore === renameResult.fileIdAfter
+                    ? 'idêntico'
+                    : 'divergente'}
+                  )
+                </dd>
+              </div>
+
+              <div className="rounded-lg border border-[var(--status-success-border)] bg-white p-3">
+                <dt className="text-[var(--text-muted)]">Integridade do conteúdo JSON</dt>
+                <dd className="mt-1 font-semibold text-[var(--status-success)]">
+                  {renameResult.contentIdentical
+                    ? 'Conteúdo 100% idêntico (SHA-256 conferido)'
+                    : 'Divergência detectada'}
+                </dd>
+                <dd
+                  className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]"
+                  title={renameResult.afterRawSha256}
+                >
+                  SHA-256: {renameResult.afterRawSha256}
+                </dd>
+              </div>
+            </dl>
+
+            <p className="mt-3 text-xs text-[var(--text-secondary)]">
+              Leitura posterior ao PATCH:{' '}
+              {renameResult.afterValidation
+                ? `arquivo "${renameResult.afterValidation.fileName}" relido e validado (${renameResult.afterValidation.summary.totalItemsCount} registro(s) nas 7 estruturas). Vínculo local atualizado para o mesmo File ID.`
+                : `arquivo "${renameResult.newName}" relido com sucesso e vínculo local atualizado para o mesmo File ID.`}
+            </p>
           </div>
         )}
       </section>
