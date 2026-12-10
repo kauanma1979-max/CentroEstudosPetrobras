@@ -750,3 +750,14 @@ test('inspectBackupCandidateForRename and executeSafeBackupRenameAndVerify prese
       err instanceof DriveApiError && err.code === 'INTEGRITY_MISMATCH'
   );
 });
+
+test('App.tsx local Backup JSON export uses OFFICIAL_BACKUP_FILENAME instead of legacy central-provas-backup name', async () => {
+  const fs = await import('node:fs/promises');
+  const path = await import('node:path');
+  const appPath = path.resolve(process.cwd(), 'src/App.tsx');
+  const appSource = await fs.readFile(appPath, 'utf8');
+
+  assert.equal(appSource.includes('central-provas-backup-'), false);
+  assert.equal(appSource.includes('a.download = OFFICIAL_BACKUP_FILENAME;'), true);
+});
+

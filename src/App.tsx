@@ -82,6 +82,7 @@ import { SimuladosView } from './components/simulados/SimuladosView';
 import { QuestionDrilldownDrawer } from './components/QuestionDrilldownDrawer';
 import { AddExamModal } from './components/AddExamModal';
 import { BackupSyncView } from './components/BackupSyncView';
+import { OFFICIAL_BACKUP_FILENAME } from './services/driveSync/driveConfig';
 
 type NavTabId =
   | 'pareto'
@@ -638,7 +639,7 @@ export default function App() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `central-provas-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = OFFICIAL_BACKUP_FILENAME;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -651,7 +652,7 @@ export default function App() {
         payload.counts.distractorStudies;
       setBackupStatus({
         type: 'ok',
-        message: `Backup exportado (${totalItems} registro(s)).`,
+        message: `Backup exportado: ${OFFICIAL_BACKUP_FILENAME} (${totalItems} registro(s)).`,
       });
     } catch {
       setBackupStatus({
