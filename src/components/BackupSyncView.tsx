@@ -44,8 +44,13 @@ import {
   inspectBackupCandidateForRename,
   readOfficialBackupFromDrive,
 } from '../services/driveSync/driveApi';
-import { validateAndSummarizeBackup } from '../services/driveSync/backupService';
+import {
+  BackupValidationError,
+  diagnoseIncompatibleBackup,
+  validateAndSummarizeBackup,
+} from '../services/driveSync/backupService';
 import type {
+  BackupCompatibilityDiagnostic,
   BackupValidationResult,
   DriveBackupRenameCandidate,
   DriveBackupRenameResult,
@@ -173,6 +178,9 @@ function BackupSyncViewContent() {
   const [remoteMeta, setRemoteMeta] = useState<DriveRemoteFileMetadata | null>(null);
   const [validationResult, setValidationResult] =
     useState<BackupValidationResult | null>(null);
+  const [compatibilityDiagnostic, setCompatibilityDiagnostic] =
+    useState<BackupCompatibilityDiagnostic | null>(null);
+  const [diagnosticReportCopied, setDiagnosticReportCopied] = useState(false);
 
   const [busyAction, setBusyAction] = useState<
     'auth' | 'picker' | 'read' | 'legacy-inspect' | 'rename' | null
@@ -231,6 +239,34 @@ function BackupSyncViewContent() {
       }
     }
     window.setTimeout(() => setOriginCopied(false), 2500);
+  };
+
+  const handleCopyDiagnosticReport = async () => {
+    if (!compatibilityDiagnostic?.plainTextReport) return;
+    try {
+      await navigator.clipboard.writeText(compatibilityDiagnostic.plainTextReport);
+      setDiagnosticReportCopied(true);
+    } catch {
+      try {
+        const el = document.createElement('textarea');
+        el.value = compatibilityDiagnostic.plainTextReport;
+        el.setAttribute('readonly', '');
+        el.style.position = 'absolute';
+        el.style.left = '-9999px';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+        setDiagnosticReportCopied(true);
+      } catch {
+        setFeedback({
+          type: 'error',
+          message:
+            'Não foi possível copiar o relatório automaticamente. Selecione e copie o texto exibido abaixo.',
+        });
+      }
+    }
+    window.setTimeout(() => setDiagnosticReportCopied(false), 2500);
   };
 
   useEffect(() => {
@@ -320,6 +356,7 @@ function BackupSyncViewContent() {
       setLinkedFile(selected);
       setRemoteMeta(null);
       setValidationResult(null);
+      setCompatibilityDiagnostic(null);
       setPickerDiagnostic(null);
       setFeedback({
         type: 'success',
@@ -370,6 +407,7 @@ function BackupSyncViewContent() {
     setLinkedFile(null);
     setRemoteMeta(null);
     setValidationResult(null);
+    setCompatibilityDiagnostic(null);
     setFeedback({
       type: 'info',
       message:
@@ -398,27 +436,51 @@ function BackupSyncViewContent() {
 
     setBusyAction('read');
     setFeedback(null);
+    setCompatibilityDiagnostic(null);
     try {
       const remote = await readOfficialBackupFromDrive(linkedFile.fileId, token);
-      const result = await validateAndSummarizeBackup({
-        fileId: remote.metadata.id,
-        fileName: remote.metadata.name,
-        parsedJson: remote.parsedJson,
-      });
       setRemoteMeta(remote.metadata);
-      setValidationResult(result);
-      setFeedback({
-        type: 'success',
-        message:
-          result.sha256Status === 'verified'
-            ? `Arquivo "${result.fileName}" lido e validado com integridade SHA-256 verificada.`
-            : `Arquivo "${result.fileName}" lido e validado (${result.summary.totalItemsCount} registro(s) identificados).`,
-      });
+      try {
+        const result = await validateAndSummarizeBackup({
+          fileId: remote.metadata.id,
+          fileName: remote.metadata.name,
+          parsedJson: remote.parsedJson,
+        });
+        setValidationResult(result);
+        setCompatibilityDiagnostic(null);
+        setFeedback({
+          type: 'success',
+          message:
+            result.sha256Status === 'verified'
+              ? `Arquivo "${result.fileName}" lido e validado com integridade SHA-256 verificada.`
+              : `Arquivo "${result.fileName}" lido e validado (${result.summary.totalItemsCount} registro(s) identificados).`,
+        });
+      } catch (validationErr) {
+        if (validationErr instanceof BackupValidationError) {
+          const diag = await diagnoseIncompatibleBackup({
+            fileId: remote.metadata.id,
+            fileName: remote.metadata.name,
+            rawJsonText: remote.rawText,
+            parsedJson: remote.parsedJson,
+            errorCode: validationErr.code,
+            errorMessage: validationErr.message,
+          });
+          setValidationResult(null);
+          setCompatibilityDiagnostic(diag);
+          setFeedback({
+            type: 'error',
+            message: `${validationErr.message} Diagnóstico completo (somente leitura) exibido abaixo.`,
+          });
+          return;
+        }
+        throw validationErr;
+      }
     } catch (err) {
       if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
         setAuthState(getAuthStateSnapshot());
       }
       setValidationResult(null);
+      setCompatibilityDiagnostic(null);
       setFeedback({
         type: 'error',
         message:
@@ -994,7 +1056,7 @@ function BackupSyncViewContent() {
           </button>
         </div>
 
-        {!validationResult ? (
+        {!validationResult && !compatibilityDiagnostic ? (
           <div className="py-8 text-center text-sm text-[var(--text-muted)]">
             Conecte sua conta Google, selecione{' '}
             <span className="font-mono text-[var(--text-secondary)]">
@@ -1003,7 +1065,280 @@ function BackupSyncViewContent() {
             e clique em <strong className="text-[var(--text-primary)]">Ler e validar backup</strong>{' '}
             para inspecionar o conteúdo e validar as sete estruturas.
           </div>
-        ) : (
+        ) : !validationResult && compatibilityDiagnostic ? (
+          <div className="mt-5 space-y-5">
+            {/* Cabeçalho de proteção e botão copiar */}
+            <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-4">
+              <div className="min-w-0 space-y-1 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[var(--status-warning)]">
+                    Diagnóstico de compatibilidade (somente leitura — GET)
+                  </span>
+                  <span className="rounded border border-[var(--status-warning-border)] bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                    {compatibilityDiagnostic.errorCode}
+                  </span>
+                </div>
+                <p className="text-[var(--text-secondary)]">
+                  Formato identificado:{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {compatibilityDiagnostic.detectedFormatLabel}
+                  </strong>
+                </p>
+                <p className="text-[var(--text-muted)]">
+                  Nenhuma alteração foi feita no Google Drive (sem PATCH/POST) nem no
+                  localStorage deste navegador.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyDiagnosticReport()}
+                className="ui-btn-secondary shrink-0"
+              >
+                {diagnosticReportCopied ? (
+                  <Check className="h-4 w-4 text-[var(--status-success)]" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
+                <span>
+                  {diagnosticReportCopied
+                    ? 'Relatório copiado'
+                    : 'Copiar relatório completo'}
+                </span>
+              </button>
+            </div>
+
+            {/* Metadados do envelope encontrado */}
+            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+              <div className="ui-surface-subtle p-3">
+                <div className="text-[var(--text-muted)]">Campo app / schema</div>
+                <div className="mt-1 break-all font-mono font-semibold text-[var(--text-primary)]">
+                  app:{' '}
+                  {compatibilityDiagnostic.envelopeFields.app.present
+                    ? JSON.stringify(compatibilityDiagnostic.envelopeFields.app.value)
+                    : '(ausente)'}
+                </div>
+                <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--text-muted)]">
+                  schema:{' '}
+                  {compatibilityDiagnostic.envelopeFields.schema.present
+                    ? JSON.stringify(
+                        compatibilityDiagnostic.envelopeFields.schema.value
+                      )
+                    : '(ausente)'}
+                </div>
+              </div>
+
+              <div className="ui-surface-subtle p-3">
+                <div className="text-[var(--text-muted)]">
+                  schemaVersion / version / revision
+                </div>
+                <div className="mt-1 font-mono font-semibold text-[var(--text-primary)]">
+                  schemaVersion:{' '}
+                  {compatibilityDiagnostic.envelopeFields.schemaVersion.present
+                    ? String(
+                        compatibilityDiagnostic.envelopeFields.schemaVersion.value
+                      )
+                    : '(ausente)'}
+                </div>
+                <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                  version:{' '}
+                  {compatibilityDiagnostic.envelopeFields.version.present
+                    ? String(compatibilityDiagnostic.envelopeFields.version.value)
+                    : '(ausente)'}{' '}
+                  · revision:{' '}
+                  {compatibilityDiagnostic.envelopeFields.revision.present
+                    ? String(compatibilityDiagnostic.envelopeFields.revision.value)
+                    : '(ausente)'}
+                </div>
+              </div>
+
+              <div className="ui-surface-subtle p-3">
+                <div className="text-[var(--text-muted)]">
+                  updatedAt / installationId
+                </div>
+                <div className="mt-1 break-all font-mono text-[var(--text-primary)]">
+                  updatedAt:{' '}
+                  {compatibilityDiagnostic.envelopeFields.updatedAt.present
+                    ? String(
+                        compatibilityDiagnostic.envelopeFields.updatedAt.value
+                      )
+                    : compatibilityDiagnostic.envelopeFields.exportedAt.present
+                    ? `(exportedAt: ${String(
+                        compatibilityDiagnostic.envelopeFields.exportedAt.value
+                      )})`
+                    : '(ausente)'}
+                </div>
+                <div className="mt-0.5 break-all font-mono text-[11px] text-[var(--text-muted)]">
+                  installationId:{' '}
+                  {compatibilityDiagnostic.envelopeFields.installationId.present
+                    ? String(
+                        compatibilityDiagnostic.envelopeFields.installationId.value
+                      )
+                    : '(ausente)'}
+                </div>
+              </div>
+
+              <div className="ui-surface-subtle p-3">
+                <div className="text-[var(--text-muted)]">
+                  sha256 (envelope) / bruto
+                </div>
+                <div className="mt-1 truncate font-mono text-[var(--text-primary)]">
+                  envelope:{' '}
+                  {compatibilityDiagnostic.sha256Procedure.existingEnvelopeSha256 ??
+                    '(ausente)'}
+                </div>
+                <div
+                  className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]"
+                  title={compatibilityDiagnostic.rawSha256}
+                >
+                  bruto: {compatibilityDiagnostic.rawSha256.slice(0, 20)}… (
+                  {compatibilityDiagnostic.fileSizeBytes} B)
+                </div>
+              </div>
+            </div>
+
+            {/* Chaves encontradas e campos extras preservados */}
+            <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  Chaves encontradas na raiz ({compatibilityDiagnostic.rootKeys.length})
+                </div>
+                <div className="mt-1 break-words font-mono text-[11px] text-[var(--text-secondary)]">
+                  {compatibilityDiagnostic.rootKeys.length > 0
+                    ? compatibilityDiagnostic.rootKeys.join(', ')
+                    : '(nenhuma)'}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  Chaves dentro de &quot;data&quot; (
+                  {compatibilityDiagnostic.dataKeys.length})
+                </div>
+                <div className="mt-1 break-words font-mono text-[11px] text-[var(--text-secondary)]">
+                  {compatibilityDiagnostic.dataKeys.length > 0
+                    ? compatibilityDiagnostic.dataKeys.join(', ')
+                    : '(bloco data ausente)'}
+                </div>
+              </div>
+            </div>
+
+            {/* Contagem nas 7 estruturas */}
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th className="py-2 pr-4 font-semibold">Estrutura esperada</th>
+                    <th className="py-2 pr-4 font-semibold">Situação no arquivo</th>
+                    <th className="py-2 pr-4 font-semibold">Tipo</th>
+                    <th className="py-2 text-right font-semibold">Registros</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {compatibilityDiagnostic.structures.map((row) => (
+                    <tr key={row.key}>
+                      <td className="py-2 pr-4">
+                        <div className="font-medium text-[var(--text-primary)]">
+                          {row.label}
+                        </div>
+                        <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                          data.{row.key}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-4">
+                        <span
+                          className={`font-semibold ${
+                            row.compatible
+                              ? 'text-[var(--status-success)]'
+                              : 'text-[var(--status-error)]'
+                          }`}
+                        >
+                          {row.compatible
+                            ? 'Presente e compatível'
+                            : row.present
+                            ? `Tipo inválido (${row.actualType})`
+                            : 'Ausente'}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-4 font-mono text-[var(--text-muted)]">
+                        {row.actualType} (esperado: {row.expectedType})
+                      </td>
+                      <td className="py-2 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {row.count !== null ? row.count : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Incompatibilidades e proposta de migração (somente leitura) */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="rounded-xl border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-4 text-xs">
+                <h3 className="font-semibold text-[var(--status-error)]">
+                  Campos ausentes ou incompatíveis (
+                  {compatibilityDiagnostic.issues.length})
+                </h3>
+                <ul className="mt-2.5 space-y-2">
+                  {compatibilityDiagnostic.issues.map((iss, idx) => (
+                    <li
+                      key={`${iss.field}-${idx}`}
+                      className="rounded-lg border border-[var(--status-error-border)] bg-white/90 p-2.5"
+                    >
+                      <div className="font-mono font-semibold text-[var(--text-primary)]">
+                        {iss.field}{' '}
+                        <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                          (encontrado: {iss.found} · esperado: {iss.expected})
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[var(--text-secondary)]">
+                        {iss.detail}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-4 text-xs">
+                <h3 className="font-semibold text-[var(--status-info)]">
+                  Proposta de migração (aguardando autorização)
+                </h3>
+                <p className="mt-1.5 leading-relaxed text-[var(--text-secondary)]">
+                  {compatibilityDiagnostic.migrationProposal.summary}
+                </p>
+                <ul className="mt-2.5 space-y-1.5">
+                  {compatibilityDiagnostic.migrationProposal.proposedPatches.map(
+                    (patch, idx) => (
+                      <li
+                        key={`${patch.field}-${idx}`}
+                        className="rounded-lg border border-[var(--status-info-border)] bg-white/90 px-2.5 py-2"
+                      >
+                        <div className="font-mono text-[11px] font-semibold text-[var(--text-primary)]">
+                          [{patch.action}] {patch.field} → {patch.valuePreview}
+                        </div>
+                        <div className="mt-0.5 text-[var(--text-secondary)]">
+                          {patch.rationale}
+                        </div>
+                      </li>
+                    )
+                  )}
+                </ul>
+                <div className="mt-3 rounded-lg border border-[var(--status-info-border)] bg-white/90 p-2.5">
+                  <div className="font-semibold text-[var(--text-primary)]">
+                    Recálculo de SHA-256
+                  </div>
+                  <ol className="mt-1 space-y-1 text-[11px] text-[var(--text-secondary)]">
+                    {compatibilityDiagnostic.sha256Procedure.steps.map(
+                      (step, idx) => (
+                        <li key={idx}>{step}</li>
+                      )
+                    )}
+                  </ol>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : validationResult ? (
           <div className="mt-5 space-y-6">
             {/* Metadados do arquivo e envelope */}
             <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
@@ -1093,7 +1428,7 @@ function BackupSyncViewContent() {
               </table>
             </div>
           </div>
-        )}
+        ) : null}
       </section>
 
       {/* Card 4: Regularização opcional do nome de backup antigo no Drive */}

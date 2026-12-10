@@ -37,6 +37,7 @@ import {
   BackupValidationError,
   canonicalJsonStringify,
   computeBackupDataSha256,
+  diagnoseIncompatibleBackup,
   validateAndSummarizeBackup,
 } from './backupService';
 import type { BackupDataPayload } from './types';
@@ -760,4 +761,107 @@ test('App.tsx local Backup JSON export uses OFFICIAL_BACKUP_FILENAME instead of 
   assert.equal(appSource.includes('central-provas-backup-'), false);
   assert.equal(appSource.includes('a.download = OFFICIAL_BACKUP_FILENAME;'), true);
 });
+
+test('diagnoseIncompatibleBackup inspects Drive v1 envelope with empty app ID without mutating data', async () => {
+  const data = makeValidBackupData();
+  const sha = await computeBackupDataSha256(data);
+  const envelope = {
+    app: '',
+    schemaVersion: 1,
+    revision: 5,
+    updatedAt: '2026-12-10T10:30:00.000Z',
+    installationId: 'inst-old',
+    sha256: sha,
+    extraNote: 'preservar-isto',
+    data,
+  };
+  const rawJsonText = JSON.stringify(envelope);
+
+  const diag = await diagnoseIncompatibleBackup({
+    fileId: 'drive-file-empty-app',
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    rawJsonText,
+    parsedJson: envelope,
+    errorCode: 'INVALID_APP',
+    errorMessage: 'Identificador de aplicação inválido (""). Esperado: "central-de-provas".',
+  });
+
+  assert.equal(diag.detectedFormat, 'drive-v1-incomplete');
+  assert.equal(diag.envelopeFields.app.present, true);
+  assert.equal(diag.envelopeFields.app.value, '');
+  assert.equal(diag.envelopeFields.schemaVersion.value, 1);
+  assert.equal(diag.envelopeFields.revision.value, 5);
+  assert.equal(diag.totalRecognizedRecords, 4);
+  assert.equal(diag.structures.every((s) => s.compatible), true);
+  assert.equal(diag.sha256Procedure.computedDataSha256, sha);
+  assert.equal(diag.migrationProposal.canPreserveAllExistingData, true);
+  assert.ok(
+    diag.migrationProposal.proposedPatches.some(
+      (p) => p.field === 'app' && p.valuePreview === '"central-de-provas"'
+    )
+  );
+  assert.ok(
+    diag.migrationProposal.preservedUnknownFields.includes('(raiz).extraNote')
+  );
+  assert.ok(diag.plainTextReport.includes('1. IDENTIFICADOR ENCONTRADO NO ARQUIVO'));
+  assert.ok(diag.plainTextReport.includes('7. CONFIRMAÇÃO DE PROTEÇÃO DOS DADOS'));
+});
+
+test('diagnoseIncompatibleBackup identifies legacy local backup format and counts present vs missing structures', async () => {
+  const baseData = makeValidBackupData();
+  const legacyExport = {
+    schema: 'central-inteligencia-provas-backup',
+    version: 1,
+    exportedAt: '2026-12-09T20:00:00.000Z',
+    counts: {
+      customQuestions: 0,
+      performanceEntries: 1,
+      studentAttempts: 1,
+      reasoningOverrides: 1,
+      distractorStudies: 0,
+    },
+    data: {
+      customQuestions: baseData.customQuestions,
+      performanceMap: baseData.performanceMap,
+      studentAttempts: baseData.studentAttempts,
+      reasoningOverrides: baseData.reasoningOverrides,
+      studiesMap: baseData.studiesMap,
+      legacyExtraField: { keepMe: true },
+    },
+  };
+
+  const diag = await diagnoseIncompatibleBackup({
+    fileId: 'drive-file-legacy-export',
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    rawJsonText: JSON.stringify(legacyExport),
+    parsedJson: legacyExport,
+    errorCode: 'INVALID_APP',
+    errorMessage: 'Identificador de aplicação inválido (""). Esperado: "central-de-provas".',
+  });
+
+  assert.equal(diag.detectedFormat, 'legacy-local-export');
+  assert.equal(diag.envelopeFields.app.present, false);
+  assert.equal(
+    diag.envelopeFields.schema.value,
+    'central-inteligencia-provas-backup'
+  );
+  assert.equal(diag.envelopeFields.version.value, 1);
+  assert.equal(diag.totalRecognizedRecords, 3);
+
+  const byKey = Object.fromEntries(diag.structures.map((s) => [s.key, s]));
+  assert.equal(byKey.performanceMap?.count, 1);
+  assert.equal(byKey.studentAttempts?.count, 1);
+  assert.equal(byKey.reasoningOverrides?.count, 1);
+  assert.equal(byKey.simuladoAttempts?.present, false);
+  assert.equal(byKey.cesgranrio14StudyMap?.present, false);
+
+  assert.ok(
+    diag.migrationProposal.preservedUnknownFields.includes('data.legacyExtraField')
+  );
+  assert.ok(
+    diag.migrationProposal.preservedUnknownFields.includes('(raiz).schema')
+  );
+  assert.equal(diag.sha256Procedure.computedDataSha256, null);
+});
+
 

@@ -126,3 +126,84 @@ export interface DriveBackupRenameResult {
   completedAt: string;
   afterValidation: BackupValidationResult | null;
 }
+
+export type BackupStructureKey = keyof BackupDataPayload;
+
+export interface BackupStructureDiagnosticRow {
+  key: BackupStructureKey;
+  label: string;
+  storageKey: string;
+  expectedType: 'array' | 'object';
+  present: boolean;
+  actualType: 'array' | 'object' | 'null' | 'undefined' | 'primitive';
+  compatible: boolean;
+  count: number | null;
+}
+
+export interface BackupIncompatibilityIssue {
+  field: string;
+  severity: 'error' | 'warning';
+  found: string;
+  expected: string;
+  detail: string;
+}
+
+export interface BackupDiagnosticFieldState {
+  present: boolean;
+  value: unknown;
+}
+
+export type DetectedBackupFormat =
+  | 'legacy-local-export'
+  | 'drive-v1-incomplete'
+  | 'unknown-object'
+  | 'invalid-root';
+
+export interface BackupCompatibilityDiagnostic {
+  inspectedAt: string;
+  fileId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  rawSha256: string;
+  errorCode: string;
+  errorMessage: string;
+  detectedFormat: DetectedBackupFormat;
+  detectedFormatLabel: string;
+  rootKeys: string[];
+  unknownRootKeys: string[];
+  dataKeys: string[];
+  unknownDataKeys: string[];
+  envelopeFields: {
+    app: BackupDiagnosticFieldState;
+    schema: BackupDiagnosticFieldState;
+    schemaVersion: BackupDiagnosticFieldState;
+    version: BackupDiagnosticFieldState;
+    revision: BackupDiagnosticFieldState;
+    updatedAt: BackupDiagnosticFieldState;
+    exportedAt: BackupDiagnosticFieldState;
+    installationId: BackupDiagnosticFieldState;
+    sha256: BackupDiagnosticFieldState;
+  };
+  structures: BackupStructureDiagnosticRow[];
+  totalRecognizedRecords: number;
+  issues: BackupIncompatibilityIssue[];
+  sha256Procedure: {
+    existingEnvelopeSha256: string | null;
+    computedDataSha256: string | null;
+    requiresRecalculation: boolean;
+    steps: string[];
+  };
+  migrationProposal: {
+    summary: string;
+    canPreserveAllExistingData: boolean;
+    proposedPatches: Array<{
+      field: string;
+      action: 'set' | 'add_if_missing' | 'preserve';
+      valuePreview: string;
+      rationale: string;
+    }>;
+    preservedUnknownFields: string[];
+  };
+  plainTextReport: string;
+}
+

@@ -1,9 +1,15 @@
 import { OFFICIAL_BACKUP_FILENAME } from './driveConfig';
 import type {
+  BackupCompatibilityDiagnostic,
   BackupDataPayload,
+  BackupDiagnosticFieldState,
   BackupEnvelopeV1,
+  BackupIncompatibilityIssue,
+  BackupStructureDiagnosticRow,
+  BackupStructureKey,
   BackupStructureSummary,
   BackupValidationResult,
+  DetectedBackupFormat,
   Sha256ValidationStatus,
 } from './types';
 
@@ -262,5 +268,635 @@ export async function validateAndSummarizeBackup(input: {
     expectedSha256: rawSha || null,
     summary: summarizeBackupData(dataPayload),
     warnings,
+  };
+}
+
+const EXPECTED_STRUCTURE_SPECS: Array<{
+  key: BackupStructureKey;
+  label: string;
+  storageKey: string;
+  expectedType: 'array' | 'object';
+}> = [
+  {
+    key: 'customQuestions',
+    label: 'Provas e questões personalizadas',
+    storageKey: 'exam_intel_custom_questions_v1',
+    expectedType: 'array',
+  },
+  {
+    key: 'performanceMap',
+    label: 'Mapa de desempenho por questão',
+    storageKey: 'exam_intel_performance_v1',
+    expectedType: 'object',
+  },
+  {
+    key: 'studentAttempts',
+    label: 'Histórico de tentativas individuais',
+    storageKey: 'exam_intel_student_attempts_v1',
+    expectedType: 'array',
+  },
+  {
+    key: 'reasoningOverrides',
+    label: 'Classificações manuais de raciocínio',
+    storageKey: 'exam_intel_reasoning_overrides_v1',
+    expectedType: 'object',
+  },
+  {
+    key: 'studiesMap',
+    label: 'Estudos de engenharia e distratores',
+    storageKey: 'exam_intel_distractor_studies_v1',
+    expectedType: 'object',
+  },
+  {
+    key: 'simuladoAttempts',
+    label: 'Tentativas e resultados de simulados',
+    storageKey: 'exam_intel_simulados_attempts_v1',
+    expectedType: 'array',
+  },
+  {
+    key: 'cesgranrio14StudyMap',
+    label: 'Estudo da prova Transpetro',
+    storageKey: 'exam_intel_cesgranrio14_study_v1',
+    expectedType: 'object',
+  },
+];
+
+const KNOWN_ENVELOPE_ROOT_KEYS = new Set([
+  'app',
+  'schema',
+  'schemaVersion',
+  'version',
+  'revision',
+  'updatedAt',
+  'exportedAt',
+  'installationId',
+  'sha256',
+  'counts',
+  'data',
+]);
+
+const KNOWN_DATA_KEYS = new Set<string>(
+  EXPECTED_STRUCTURE_SPECS.map((spec) => spec.key)
+);
+
+function detectValueKind(
+  value: unknown
+): BackupStructureDiagnosticRow['actualType'] {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'object') return 'object';
+  return 'primitive';
+}
+
+function formatDiagnosticScalar(value: unknown): string {
+  if (value === undefined) return '(ausente)';
+  if (value === null) return 'null';
+  if (typeof value === 'string') {
+    return value === '' ? '"" (string vazia)' : JSON.stringify(value);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (Array.isArray(value)) return `[Array(${value.length})]`;
+  return '[Objeto]';
+}
+
+function readFieldState(
+  obj: Record<string, unknown> | null,
+  key: string
+): BackupDiagnosticFieldState {
+  if (!obj || !(key in obj)) {
+    return { present: false, value: undefined };
+  }
+  return { present: true, value: obj[key] };
+}
+
+/**
+ * Executa diagnóstico estrutural completo (100% somente leitura) de um JSON incompatível ou legado,
+ * preservando campos desconhecidos e sem gravar nada no Google Drive nem no localStorage.
+ */
+export async function diagnoseIncompatibleBackup(input: {
+  fileId: string;
+  fileName: string;
+  rawJsonText?: string;
+  parsedJson?: unknown;
+  errorCode?: string;
+  errorMessage?: string;
+}): Promise<BackupCompatibilityDiagnostic> {
+  const inspectedAt = new Date().toISOString();
+  const rawText =
+    typeof input.rawJsonText === 'string'
+      ? input.rawJsonText
+      : JSON.stringify(input.parsedJson ?? null);
+  const fileSizeBytes = new TextEncoder().encode(rawText).byteLength;
+  const rawSha256 = await computeSha256Hex(rawText);
+
+  let parsed = input.parsedJson;
+  if (parsed === undefined && typeof input.rawJsonText === 'string') {
+    try {
+      parsed = JSON.parse(input.rawJsonText);
+    } catch {
+      parsed = undefined;
+    }
+  }
+
+  const rootObj = isPlainObject(parsed) ? parsed : null;
+  const rootKeys = rootObj ? Object.keys(rootObj) : [];
+  const unknownRootKeys = rootKeys.filter(
+    (key) => !KNOWN_ENVELOPE_ROOT_KEYS.has(key)
+  );
+
+  const envelopeFields = {
+    app: readFieldState(rootObj, 'app'),
+    schema: readFieldState(rootObj, 'schema'),
+    schemaVersion: readFieldState(rootObj, 'schemaVersion'),
+    version: readFieldState(rootObj, 'version'),
+    revision: readFieldState(rootObj, 'revision'),
+    updatedAt: readFieldState(rootObj, 'updatedAt'),
+    exportedAt: readFieldState(rootObj, 'exportedAt'),
+    installationId: readFieldState(rootObj, 'installationId'),
+    sha256: readFieldState(rootObj, 'sha256'),
+  };
+
+  const dataContainer =
+    rootObj && isPlainObject(rootObj.data) ? rootObj.data : null;
+  const dataKeys = dataContainer ? Object.keys(dataContainer) : [];
+  const unknownDataKeys = dataKeys.filter((key) => !KNOWN_DATA_KEYS.has(key));
+
+  const structures: BackupStructureDiagnosticRow[] = EXPECTED_STRUCTURE_SPECS.map(
+    (spec) => {
+      const value = dataContainer ? dataContainer[spec.key] : undefined;
+      const present = Boolean(dataContainer && spec.key in dataContainer);
+      const actualType = detectValueKind(value);
+      const compatible =
+        spec.expectedType === 'array'
+          ? actualType === 'array'
+          : actualType === 'object';
+      let count: number | null = null;
+      if (actualType === 'array') {
+        count = (value as unknown[]).length;
+      } else if (actualType === 'object') {
+        count = Object.keys(value as Record<string, unknown>).length;
+      }
+      return {
+        key: spec.key,
+        label: spec.label,
+        storageKey: spec.storageKey,
+        expectedType: spec.expectedType,
+        present,
+        actualType,
+        compatible,
+        count,
+      };
+    }
+  );
+
+  const totalRecognizedRecords = structures.reduce(
+    (sum, row) => sum + (row.count ?? 0),
+    0
+  );
+
+  let detectedFormat: DetectedBackupFormat = 'unknown-object';
+  let detectedFormatLabel = 'Objeto JSON com envelope não reconhecido';
+  if (!rootObj) {
+    detectedFormat = 'invalid-root';
+    detectedFormatLabel = 'Raiz JSON não estruturada como objeto';
+  } else if (
+    envelopeFields.schema.value === 'central-inteligencia-provas-backup' ||
+    (envelopeFields.schema.present &&
+      envelopeFields.version.present &&
+      !envelopeFields.app.present &&
+      !envelopeFields.schemaVersion.present)
+  ) {
+    detectedFormat = 'legacy-local-export';
+    detectedFormatLabel =
+      'Backup JSON local legado (schema: "central-inteligencia-provas-backup", version: 1)';
+  } else if (
+    dataContainer &&
+    (envelopeFields.app.present ||
+      envelopeFields.schemaVersion.present ||
+      envelopeFields.revision.present ||
+      envelopeFields.installationId.present ||
+      envelopeFields.updatedAt.present ||
+      structures.some((s) => s.present))
+  ) {
+    detectedFormat = 'drive-v1-incomplete';
+    detectedFormatLabel =
+      'Envelope Drive v1 com campo(s) obrigatório(s) ausente(s) ou divergente(s)';
+  }
+
+  const issues: BackupIncompatibilityIssue[] = [];
+
+  if (!rootObj) {
+    issues.push({
+      field: '(raiz)',
+      severity: 'error',
+      found: detectValueKind(parsed),
+      expected: 'objeto JSON { ... }',
+      detail: 'O arquivo não possui um objeto JSON na raiz.',
+    });
+  } else {
+    if (envelopeFields.app.value !== EXPECTED_APP_ID) {
+      issues.push({
+        field: 'app',
+        severity: 'error',
+        found: envelopeFields.app.present
+          ? formatDiagnosticScalar(envelopeFields.app.value)
+          : '(ausente)',
+        expected: JSON.stringify(EXPECTED_APP_ID),
+        detail:
+          envelopeFields.app.present
+            ? `O campo "app" está com valor ${formatDiagnosticScalar(envelopeFields.app.value)}.`
+            : envelopeFields.schema.present
+            ? `O campo "app" está ausente; o arquivo usa o identificador legado "schema": ${formatDiagnosticScalar(envelopeFields.schema.value)}.`
+            : 'O campo obrigatório "app" está ausente no envelope.',
+      });
+    }
+
+    if (envelopeFields.schemaVersion.value !== EXPECTED_SCHEMA_VERSION) {
+      issues.push({
+        field: 'schemaVersion',
+        severity: 'error',
+        found: envelopeFields.schemaVersion.present
+          ? formatDiagnosticScalar(envelopeFields.schemaVersion.value)
+          : '(ausente)',
+        expected: String(EXPECTED_SCHEMA_VERSION),
+        detail: envelopeFields.version.present
+          ? `O campo "schemaVersion" está ausente; o arquivo traz "version": ${formatDiagnosticScalar(envelopeFields.version.value)}.`
+          : 'O campo obrigatório "schemaVersion" está ausente ou diferente de 1.',
+      });
+    }
+
+    if (!dataContainer) {
+      issues.push({
+        field: 'data',
+        severity: 'error',
+        found: 'data' in rootObj ? detectValueKind(rootObj.data) : '(ausente)',
+        expected: 'objeto contendo as 7 estruturas de progresso',
+        detail: 'O bloco obrigatório "data" não é um objeto válido.',
+      });
+    } else {
+      for (const row of structures) {
+        if (!row.present) {
+          issues.push({
+            field: `data.${row.key}`,
+            severity: 'error',
+            found: '(ausente)',
+            expected: row.expectedType,
+            detail: `A estrutura "${row.key}" (${row.label}) não existe em "data".`,
+          });
+        } else if (!row.compatible) {
+          issues.push({
+            field: `data.${row.key}`,
+            severity: 'error',
+            found: row.actualType,
+            expected: row.expectedType,
+            detail: `A estrutura "${row.key}" veio como ${row.actualType}, mas o esperado é ${row.expectedType}.`,
+          });
+        }
+      }
+    }
+
+    if (!envelopeFields.revision.present) {
+      issues.push({
+        field: 'revision',
+        severity: 'warning',
+        found: '(ausente)',
+        expected: 'número inteiro >= 0 (ex.: 1)',
+        detail:
+          'Metadado opcional na leitura, mas recomendado no envelope v1 para controle de revisão.',
+      });
+    }
+
+    if (!envelopeFields.updatedAt.present) {
+      issues.push({
+        field: 'updatedAt',
+        severity: 'warning',
+        found: '(ausente)',
+        expected: 'timestamp ISO-8601',
+        detail: envelopeFields.exportedAt.present
+          ? `Arquivo possui "exportedAt": ${formatDiagnosticScalar(envelopeFields.exportedAt.value)}, sem "updatedAt".`
+          : 'Timestamp "updatedAt" ausente no envelope.',
+      });
+    }
+
+    if (!envelopeFields.installationId.present) {
+      issues.push({
+        field: 'installationId',
+        severity: 'warning',
+        found: '(ausente)',
+        expected: 'identificador da instalação',
+        detail: 'Metadado de origem da instalação ausente no envelope.',
+      });
+    }
+  }
+
+  const allSevenCompatible = structures.every((row) => row.compatible);
+  const existingEnvelopeSha256 =
+    typeof envelopeFields.sha256.value === 'string' &&
+    envelopeFields.sha256.value.trim()
+      ? envelopeFields.sha256.value.trim()
+      : null;
+
+  let computedDataSha256: string | null = null;
+  if (dataContainer && allSevenCompatible) {
+    const candidatePayload: BackupDataPayload = {
+      customQuestions: dataContainer.customQuestions as BackupDataPayload['customQuestions'],
+      performanceMap: dataContainer.performanceMap as BackupDataPayload['performanceMap'],
+      studentAttempts: dataContainer.studentAttempts as BackupDataPayload['studentAttempts'],
+      reasoningOverrides: dataContainer.reasoningOverrides as BackupDataPayload['reasoningOverrides'],
+      studiesMap: dataContainer.studiesMap as BackupDataPayload['studiesMap'],
+      simuladoAttempts: dataContainer.simuladoAttempts as BackupDataPayload['simuladoAttempts'],
+      cesgranrio14StudyMap: dataContainer.cesgranrio14StudyMap as BackupDataPayload['cesgranrio14StudyMap'],
+    };
+    computedDataSha256 = await computeBackupDataSha256(candidatePayload);
+
+    if (
+      existingEnvelopeSha256 &&
+      existingEnvelopeSha256.toLowerCase() !== computedDataSha256.toLowerCase()
+    ) {
+      issues.push({
+        field: 'sha256',
+        severity: 'error',
+        found: existingEnvelopeSha256,
+        expected: computedDataSha256,
+        detail:
+          'O hash "sha256" salvo no envelope não confere com o cálculo canônico do bloco "data".',
+      });
+    }
+  } else if (!existingEnvelopeSha256) {
+    issues.push({
+      field: 'sha256',
+      severity: 'warning',
+      found: '(ausente)',
+      expected: 'hash SHA-256 hexadecimal do bloco "data" canônico',
+      detail:
+        'O campo "sha256" está ausente no envelope; na validação v1 gera aviso se continuar ausente ou verificação exata se recalculado.',
+    });
+  }
+
+  const missingStructures = structures.filter((row) => !row.present);
+  const invalidTypeStructures = structures.filter(
+    (row) => row.present && !row.compatible
+  );
+
+  const proposedPatches: BackupCompatibilityDiagnostic['migrationProposal']['proposedPatches'] =
+    [];
+
+  if (rootObj) {
+    if (envelopeFields.app.value !== EXPECTED_APP_ID) {
+      proposedPatches.push({
+        field: 'app',
+        action: 'set',
+        valuePreview: '"central-de-provas"',
+        rationale:
+          'Define o identificador oficial da aplicação exigido pela validação da Central de Provas.',
+      });
+    }
+
+    if (envelopeFields.schemaVersion.value !== EXPECTED_SCHEMA_VERSION) {
+      proposedPatches.push({
+        field: 'schemaVersion',
+        action: envelopeFields.schemaVersion.present ? 'set' : 'add_if_missing',
+        valuePreview: '1',
+        rationale: envelopeFields.version.present
+          ? `Adiciona "schemaVersion": 1 mantendo o campo original "version": ${formatDiagnosticScalar(envelopeFields.version.value)} sem alterá-lo.`
+          : 'Define a versão de esquema esperada pelo validador v1.',
+      });
+    }
+
+    if (!envelopeFields.revision.present) {
+      proposedPatches.push({
+        field: 'revision',
+        action: 'add_if_missing',
+        valuePreview: '1',
+        rationale: 'Adiciona revisão inicial caso o envelope legado não possua "revision".',
+      });
+    }
+
+    if (!envelopeFields.updatedAt.present) {
+      proposedPatches.push({
+        field: 'updatedAt',
+        action: 'add_if_missing',
+        valuePreview:
+          typeof envelopeFields.exportedAt.value === 'string' &&
+          envelopeFields.exportedAt.value.trim()
+            ? JSON.stringify(envelopeFields.exportedAt.value)
+            : '(timestamp ISO da migração autorizada)',
+        rationale:
+          typeof envelopeFields.exportedAt.value === 'string' &&
+          envelopeFields.exportedAt.value.trim()
+            ? 'Reaproveita a data original de "exportedAt" preservando o histórico.'
+            : 'Preenche "updatedAt" apenas se ausente.',
+      });
+    }
+
+    if (!envelopeFields.installationId.present) {
+      proposedPatches.push({
+        field: 'installationId',
+        action: 'add_if_missing',
+        valuePreview: '"legacy-import" (ou ID gerado apenas na migração)',
+        rationale:
+          'Mantém rastreabilidade sem inventar progresso acadêmico.',
+      });
+    }
+
+    if (dataContainer) {
+      for (const missingRow of missingStructures) {
+        proposedPatches.push({
+          field: `data.${missingRow.key}`,
+          action: 'add_if_missing',
+          valuePreview: missingRow.expectedType === 'array' ? '[]' : '{}',
+          rationale: `Coleção ausente no formato anterior (${missingRow.label}); só deve ser inicializada vazia se autorizada na migração, sem tocar nas demais coleções.`,
+        });
+      }
+    }
+
+    const preservedUnknownFields = [
+      ...unknownRootKeys.map((k) => `(raiz).${k}`),
+      ...(envelopeFields.schema.present ? ['(raiz).schema'] : []),
+      ...(envelopeFields.version.present ? ['(raiz).version'] : []),
+      ...(envelopeFields.exportedAt.present ? ['(raiz).exportedAt'] : []),
+      ...('counts' in rootObj ? ['(raiz).counts'] : []),
+      ...unknownDataKeys.map((k) => `data.${k}`),
+    ];
+
+    for (const preserved of preservedUnknownFields) {
+      proposedPatches.push({
+        field: preserved,
+        action: 'preserve',
+        valuePreview: '(inalterado)',
+        rationale:
+          'Campo adicional ou legado preservado integralmente sem descarte.',
+      });
+    }
+
+    const requiresRecalculation =
+      Boolean(existingEnvelopeSha256) ||
+      !allSevenCompatible ||
+      (computedDataSha256 !== null &&
+        existingEnvelopeSha256?.toLowerCase() !==
+          computedDataSha256.toLowerCase());
+
+    const shaSteps = [
+      '1. Extrair exatamente o objeto "data" com as 7 coleções obrigatórias (customQuestions, performanceMap, studentAttempts, reasoningOverrides, studiesMap, simuladoAttempts, cesgranrio14StudyMap), sem remover registros.',
+      '2. Serializar o objeto "data" de forma determinística com canonicalJsonStringify(data) (chaves ordenadas recursivamente em ordem lexicográfica, ignorando valores undefined e sem espaços extras).',
+      '3. Calcular o digest SHA-256 em hexadecimal minúsculo sobre os bytes UTF-8 dessa string canônica (crypto.subtle.digest("SHA-256", bytes)).',
+      '4. Gravar o resultado no campo de topo "sha256" do envelope antes de qualquer escrita futura autorizada — o hash depende apenas do bloco "data" canônico (não muda por causa de "app", "schemaVersion" ou campos de envelope).',
+    ];
+
+    const onlyAppIssue =
+      Boolean(dataContainer) &&
+      allSevenCompatible &&
+      envelopeFields.schemaVersion.value === EXPECTED_SCHEMA_VERSION &&
+      envelopeFields.app.value !== EXPECTED_APP_ID &&
+      (!existingEnvelopeSha256 ||
+        (computedDataSha256 !== null &&
+          existingEnvelopeSha256.toLowerCase() ===
+            computedDataSha256.toLowerCase()));
+
+    const summary = onlyAppIssue
+      ? 'O bloco "data" (todas as 7 estruturas) e "schemaVersion": 1 já estão íntegros; basta corrigir o campo "app" do envelope para "central-de-provas", preservando todos os dados e campos extras.'
+      : detectedFormat === 'legacy-local-export'
+      ? `O arquivo usa o formato de exportação local legado (${formatDiagnosticScalar(envelopeFields.schema.value)}). A migração proposta adiciona os campos de envelope v1 ("app": "central-de-provas", "schemaVersion": 1), inicializa explicitamente ${missingStructures.length} coleção(ões) ausente(s) como vazias e preserva integralmente os ${totalRecognizedRecords} registros existentes e os campos legados.`
+      : `Foram detectadas ${issues.filter((i) => i.severity === 'error').length} incompatibilidade(s) impeditiva(s) e ${issues.filter((i) => i.severity === 'warning').length} aviso(s). Todas as coleções existentes (${totalRecognizedRecords} registros) e campos extras podem ser preservados na migração após sua autorização.`;
+
+    const plainTextLines = [
+      '=== RELATÓRIO DE COMPATIBILIDADE (SOMENTE LEITURA) ===',
+      `Arquivo: ${input.fileName} (File ID: ${input.fileId})`,
+      `Tamanho UTF-8: ${fileSizeBytes} bytes | SHA-256 bruto do arquivo: ${rawSha256}`,
+      `Inspecionado em: ${inspectedAt}`,
+      '',
+      '1. IDENTIFICADOR ENCONTRADO NO ARQUIVO',
+      `- app: ${envelopeFields.app.present ? formatDiagnosticScalar(envelopeFields.app.value) : '(ausente)'}`,
+      `- schema (legado): ${envelopeFields.schema.present ? formatDiagnosticScalar(envelopeFields.schema.value) : '(ausente)'}`,
+      `- Formato detectado: ${detectedFormatLabel}`,
+      '',
+      '2. ESTRUTURA REAL DO JSON',
+      `- Chaves na raiz (${rootKeys.length}): ${rootKeys.length > 0 ? rootKeys.join(', ') : '(nenhuma)'}`,
+      `- schemaVersion: ${envelopeFields.schemaVersion.present ? formatDiagnosticScalar(envelopeFields.schemaVersion.value) : '(ausente)'}`,
+      `- version (legado): ${envelopeFields.version.present ? formatDiagnosticScalar(envelopeFields.version.value) : '(ausente)'}`,
+      `- revision: ${envelopeFields.revision.present ? formatDiagnosticScalar(envelopeFields.revision.value) : '(ausente)'}`,
+      `- updatedAt: ${envelopeFields.updatedAt.present ? formatDiagnosticScalar(envelopeFields.updatedAt.value) : '(ausente)'}`,
+      `- exportedAt (legado): ${envelopeFields.exportedAt.present ? formatDiagnosticScalar(envelopeFields.exportedAt.value) : '(ausente)'}`,
+      `- installationId: ${envelopeFields.installationId.present ? formatDiagnosticScalar(envelopeFields.installationId.value) : '(ausente)'}`,
+      `- sha256 (envelope): ${existingEnvelopeSha256 ?? '(ausente)'}`,
+      `- Chaves dentro de "data" (${dataKeys.length}): ${dataKeys.length > 0 ? dataKeys.join(', ') : '(bloco data ausente)'}`,
+      `- Campos extras/desconhecidos preservados: ${preservedUnknownFields.length > 0 ? preservedUnknownFields.join(', ') : 'nenhum'}`,
+      '',
+      '3. CONTAGEM DOS REGISTROS NAS 7 ESTRUTURAS',
+      ...structures.map(
+        (row) =>
+          `- ${row.key} (${row.label}): ${row.compatible ? `${row.count ?? 0} registro(s)` : row.present ? `TIPO INVÁLIDO (${row.actualType})` : 'AUSENTE'} [esperado: ${row.expectedType}]`
+      ),
+      `Total de registros reconhecidos: ${totalRecognizedRecords}`,
+      '',
+      '4. CAMPOS AUSENTES OU INCOMPATÍVEIS',
+      ...(issues.length > 0
+        ? issues.map(
+            (iss) =>
+              `- [${iss.severity.toUpperCase()}] ${iss.field}: encontrado ${iss.found} | esperado ${iss.expected} — ${iss.detail}`
+          )
+        : ['- Nenhuma incompatibilidade encontrada.']),
+      '',
+      '5. COMPARAÇÃO ENTRE FORMATO ENCONTRADO E ATUAL (Drive v1)',
+      `- Encontrado: app=${envelopeFields.app.present ? formatDiagnosticScalar(envelopeFields.app.value) : '(ausente)'}, schemaVersion=${envelopeFields.schemaVersion.present ? formatDiagnosticScalar(envelopeFields.schemaVersion.value) : '(ausente)'}, estruturas em data=${structures.filter((s) => s.compatible).length}/7`,
+      '- Esperado: app="central-de-provas", schemaVersion=1, estruturas em data=7/7',
+      '',
+      '6. PROPOSTA DE MIGRAÇÃO (AGUARDANDO AUTORIZAÇÃO)',
+      `- Resumo: ${summary}`,
+      ...proposedPatches.map(
+        (p) => `- [${p.action.toUpperCase()}] ${p.field} => ${p.valuePreview} (${p.rationale})`
+      ),
+      `- SHA-256 calculado sobre "data" atual: ${computedDataSha256 ?? 'não calculável até existir as 7 estruturas válidas'}`,
+      '- Procedimento SHA-256:',
+      ...shaSteps.map((s) => `  ${s}`),
+      '',
+      '7. CONFIRMAÇÃO DE PROTEÇÃO DOS DADOS',
+      '- Nenhuma modificação foi executada no Google Drive (nenhum PATCH ou POST), nenhum arquivo foi criado/sobrescrito e nada foi restaurado no localStorage.',
+    ];
+
+    return {
+      inspectedAt,
+      fileId: input.fileId,
+      fileName: input.fileName,
+      fileSizeBytes,
+      rawSha256,
+      errorCode: input.errorCode ?? 'VALIDATION_FAILED',
+      errorMessage: input.errorMessage ?? 'Arquivo incompatível com o esquema Drive v1.',
+      detectedFormat,
+      detectedFormatLabel,
+      rootKeys,
+      unknownRootKeys,
+      dataKeys,
+      unknownDataKeys,
+      envelopeFields,
+      structures,
+      totalRecognizedRecords,
+      issues,
+      sha256Procedure: {
+        existingEnvelopeSha256,
+        computedDataSha256,
+        requiresRecalculation,
+        steps: shaSteps,
+      },
+      migrationProposal: {
+        summary,
+        canPreserveAllExistingData: invalidTypeStructures.length === 0,
+        proposedPatches,
+        preservedUnknownFields,
+      },
+      plainTextReport: plainTextLines.join('\n'),
+    };
+  }
+
+  // Caso fallback quando a raiz não é um objeto JSON
+  const shaSteps = [
+    '1. Não foi possível construir o objeto "data" porque a raiz do JSON não é um objeto estruturado.',
+    '2. Após correção manual ou autorização de formato válido, serializar "data" com canonicalJsonStringify(data) e calcular SHA-256 UTF-8.',
+  ];
+
+  const plainTextLines = [
+    '=== RELATÓRIO DE COMPATIBILIDADE (SOMENTE LEITURA) ===',
+    `Arquivo: ${input.fileName} (File ID: ${input.fileId})`,
+    `Tamanho UTF-8: ${fileSizeBytes} bytes | SHA-256 bruto: ${rawSha256}`,
+    `Erro: ${input.errorMessage ?? 'Raiz JSON não estruturada como objeto.'}`,
+    'Nenhuma alteração foi feita no Google Drive ou no localStorage.',
+  ];
+
+  return {
+    inspectedAt,
+    fileId: input.fileId,
+    fileName: input.fileName,
+    fileSizeBytes,
+    rawSha256,
+    errorCode: input.errorCode ?? 'INVALID_ENVELOPE',
+    errorMessage:
+      input.errorMessage ?? 'A raiz do JSON deve ser um objeto estruturado.',
+    detectedFormat,
+    detectedFormatLabel,
+    rootKeys,
+    unknownRootKeys,
+    dataKeys,
+    unknownDataKeys,
+    envelopeFields,
+    structures,
+    totalRecognizedRecords,
+    issues,
+    sha256Procedure: {
+      existingEnvelopeSha256: null,
+      computedDataSha256: null,
+      requiresRecalculation: true,
+      steps: shaSteps,
+    },
+    migrationProposal: {
+      summary:
+        'A raiz do JSON não é um objeto válido; não há proposta automática segura sem inspeção manual.',
+      canPreserveAllExistingData: false,
+      proposedPatches: [],
+      preservedUnknownFields: [],
+    },
+    plainTextReport: plainTextLines.join('\n'),
   };
 }
