@@ -46,7 +46,9 @@ import {
 } from '../services/driveSync/driveApi';
 import {
   BackupValidationError,
+  auditLocalVsDriveBackup,
   diagnoseIncompatibleBackup,
+  inspectLocalProgressStorage,
   validateAndSummarizeBackup,
 } from '../services/driveSync/backupService';
 import type {
@@ -57,6 +59,9 @@ import type {
   DriveRemoteFileMetadata,
   DriveSelectedFileMetadata,
   GoogleAuthStateSnapshot,
+  LocalStorageAuditResult,
+  LocalVsDriveAuditReport,
+  StructurePresenceState,
 } from '../services/driveSync/types';
 
 function formatDurationSeconds(totalSeconds: number): string {
@@ -181,6 +186,12 @@ function BackupSyncViewContent() {
   const [compatibilityDiagnostic, setCompatibilityDiagnostic] =
     useState<BackupCompatibilityDiagnostic | null>(null);
   const [diagnosticReportCopied, setDiagnosticReportCopied] = useState(false);
+  const [localAudit, setLocalAudit] = useState<LocalStorageAuditResult>(() =>
+    inspectLocalProgressStorage()
+  );
+  const [comparativeAudit, setComparativeAudit] =
+    useState<LocalVsDriveAuditReport | null>(null);
+  const [comparativeAuditCopied, setComparativeAuditCopied] = useState(false);
 
   const [busyAction, setBusyAction] = useState<
     'auth' | 'picker' | 'read' | 'legacy-inspect' | 'rename' | null
@@ -267,6 +278,38 @@ function BackupSyncViewContent() {
       }
     }
     window.setTimeout(() => setDiagnosticReportCopied(false), 2500);
+  };
+
+  const handleRefreshLocalAudit = () => {
+    setLocalAudit(inspectLocalProgressStorage());
+  };
+
+  const handleCopyComparativeAudit = async () => {
+    if (!comparativeAudit?.plainTextReport) return;
+    try {
+      await navigator.clipboard.writeText(comparativeAudit.plainTextReport);
+      setComparativeAuditCopied(true);
+    } catch {
+      try {
+        const el = document.createElement('textarea');
+        el.value = comparativeAudit.plainTextReport;
+        el.setAttribute('readonly', '');
+        el.style.position = 'absolute';
+        el.style.left = '-9999px';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+        setComparativeAuditCopied(true);
+      } catch {
+        setFeedback({
+          type: 'error',
+          message:
+            'Não foi possível copiar o relatório comparativo automaticamente.',
+        });
+      }
+    }
+    window.setTimeout(() => setComparativeAuditCopied(false), 2500);
   };
 
   useEffect(() => {
@@ -408,6 +451,7 @@ function BackupSyncViewContent() {
     setRemoteMeta(null);
     setValidationResult(null);
     setCompatibilityDiagnostic(null);
+    setComparativeAudit(null);
     setFeedback({
       type: 'info',
       message:
@@ -437,9 +481,19 @@ function BackupSyncViewContent() {
     setBusyAction('read');
     setFeedback(null);
     setCompatibilityDiagnostic(null);
+    setLocalAudit(inspectLocalProgressStorage());
     try {
       const remote = await readOfficialBackupFromDrive(linkedFile.fileId, token);
       setRemoteMeta(remote.metadata);
+      const comparison = auditLocalVsDriveBackup({
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        remoteModifiedTime: remote.metadata.modifiedTime,
+        remoteRawText: remote.rawText,
+        remoteParsedJson: remote.parsedJson,
+      });
+      setComparativeAudit(comparison);
+
       try {
         const result = await validateAndSummarizeBackup({
           fileId: remote.metadata.id,
@@ -452,8 +506,8 @@ function BackupSyncViewContent() {
           type: 'success',
           message:
             result.sha256Status === 'verified'
-              ? `Arquivo "${result.fileName}" lido e validado com integridade SHA-256 verificada.`
-              : `Arquivo "${result.fileName}" lido e validado (${result.summary.totalItemsCount} registro(s) identificados).`,
+              ? `Arquivo "${result.fileName}" lido, validado com SHA-256 e comparado com os dados locais.`
+              : `Arquivo "${result.fileName}" lido, validado (${result.summary.totalItemsCount} registro(s)) e comparado com os dados locais.`,
         });
       } catch (validationErr) {
         if (validationErr instanceof BackupValidationError) {
@@ -469,7 +523,7 @@ function BackupSyncViewContent() {
           setCompatibilityDiagnostic(diag);
           setFeedback({
             type: 'error',
-            message: `${validationErr.message} Diagnóstico completo (somente leitura) exibido abaixo.`,
+            message: `${validationErr.message} Diagnóstico e auditoria comparativa (somente leitura) exibidos abaixo.`,
           });
           return;
         }
@@ -481,6 +535,7 @@ function BackupSyncViewContent() {
       }
       setValidationResult(null);
       setCompatibilityDiagnostic(null);
+      setComparativeAudit(null);
       setFeedback({
         type: 'error',
         message:
@@ -1429,6 +1484,275 @@ function BackupSyncViewContent() {
             </div>
           </div>
         ) : null}
+      </section>
+
+      {/* Auditoria comparativa: Dados locais (localStorage) × Google Drive (somente leitura) */}
+      <section
+        aria-label="Auditoria comparativa entre dados locais e Google Drive"
+        className="ui-card p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+          <div>
+            <h2 className="ui-section-title">
+              Auditoria comparativa — Dados locais (localStorage) × Google Drive
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              Inspeciona somente leitura as 7 chaves oficiais de progresso deste
+              navegador (excluindo{' '}
+              <code className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 font-mono">
+                exam_intel_sidebar_collapsed_v1
+              </code>
+              ) e compara com o arquivo do Drive via GET.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRefreshLocalAudit}
+              disabled={busyAction !== null}
+              className="ui-btn-secondary"
+            >
+              <RefreshCw className="h-4 w-4" />
+              <span>Atualizar leitura local</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleReadAndValidate()}
+              disabled={
+                !authState.connected || !linkedFile?.fileId || busyAction !== null
+              }
+              className="ui-btn-primary"
+            >
+              {busyAction === 'read' ? (
+                <RefreshCw className="h-4 w-4 animate-spin" />
+              ) : (
+                <FileCheck2 className="h-4 w-4" />
+              )}
+              <span>Comparar local × Drive (GET)</span>
+            </button>
+
+            {comparativeAudit && (
+              <button
+                type="button"
+                onClick={() => void handleCopyComparativeAudit()}
+                className="ui-btn-secondary"
+              >
+                {comparativeAuditCopied ? (
+                  <Check className="h-4 w-4 text-[var(--status-success)]" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
+                <span>
+                  {comparativeAuditCopied
+                    ? 'Relatório copiado'
+                    : 'Copiar relatório comparativo'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Métricas consolidadas */}
+        <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div className="ui-surface-subtle p-3.5">
+            <div className="text-[var(--text-muted)]">
+              Chaves localStorage existentes (7 auditadas)
+            </div>
+            <div className="mt-1 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+              {comparativeAudit
+                ? comparativeAudit.existingLocalStorageKeyCount
+                : localAudit.existingKeyCount}{' '}
+              / 7
+            </div>
+            <div className="mt-0.5 text-[var(--text-muted)]">
+              Preferência de menu excluída
+            </div>
+          </div>
+
+          <div className="ui-surface-subtle p-3.5">
+            <div className="text-[var(--text-muted)]">Total de registros locais</div>
+            <div className="mt-1 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+              {comparativeAudit
+                ? comparativeAudit.totalLocalRecords
+                : localAudit.totalRecords}{' '}
+              registro(s)
+            </div>
+            <div className="mt-0.5 text-[var(--text-muted)]">
+              Somente leitura do navegador
+            </div>
+          </div>
+
+          <div className="ui-surface-subtle p-3.5">
+            <div className="text-[var(--text-muted)]">
+              Total de registros no Drive
+            </div>
+            <div className="mt-1 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+              {comparativeAudit
+                ? `${comparativeAudit.totalRemoteRecords} registro(s)`
+                : 'Aguardando leitura GET'}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
+              {linkedFile ? `ID: ${linkedFile.fileId}` : 'Nenhum arquivo vinculado'}
+            </div>
+          </div>
+
+          <div className="ui-surface-subtle p-3.5">
+            <div className="text-[var(--text-muted)]">
+              Última modificação no Drive
+            </div>
+            <div className="mt-1 font-medium text-[var(--text-primary)] tabular-nums">
+              {comparativeAudit
+                ? formatDateTime(comparativeAudit.remoteModifiedTime ?? undefined)
+                : remoteMeta?.modifiedTime
+                ? formatDateTime(remoteMeta.modifiedTime)
+                : 'Aguardando leitura GET'}
+            </div>
+            <div className="mt-0.5 text-[var(--text-muted)] tabular-nums">
+              {comparativeAudit
+                ? `Tamanho: ${formatBytes(String(comparativeAudit.remoteFileSizeBytes))}`
+                : 'Zero PATCH/POST nesta etapa'}
+            </div>
+          </div>
+        </div>
+
+        {/* Tabela comparativa das 7 estruturas */}
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                <th className="py-2.5 pr-4 font-semibold">Estrutura / Chave</th>
+                <th className="py-2.5 pr-4 font-semibold">Estado Local</th>
+                <th className="py-2.5 pr-4 text-right font-semibold">Qtd. Local</th>
+                <th className="py-2.5 pr-4 font-semibold">Estado Drive</th>
+                <th className="py-2.5 pr-4 text-right font-semibold">Qtd. Drive</th>
+                <th className="py-2.5 pr-4 font-semibold">Dados apenas locais</th>
+                <th className="py-2.5 font-semibold">Dados apenas no Drive</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {(comparativeAudit
+                ? comparativeAudit.rows
+                : localAudit.rows.map((r) => ({
+                    ...r,
+                    localKeyExists: r.keyExists,
+                    localState: r.state as StructurePresenceState,
+                    remoteState: null as StructurePresenceState | null,
+                    localCount: r.count,
+                    remoteCount: null as number | null,
+                    localOnlyCount: 0,
+                    remoteOnlyCount: 0,
+                    divergentCount: 0,
+                    hasLocalOnlyData: false,
+                    hasRemoteOnlyData: false,
+                  }))
+              ).map((row) => (
+                <tr key={row.key} className="hover:bg-[var(--bg-surface-hover)]">
+                  <td className="py-2.5 pr-4">
+                    <div className="font-medium text-[var(--text-primary)]">
+                      {row.label}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                      {row.storageKey}
+                    </div>
+                  </td>
+                  <td className="py-2.5 pr-4 font-mono">
+                    <span
+                      className={
+                        row.localState === 'preenchida'
+                          ? 'font-semibold text-[var(--status-success)]'
+                          : row.localState === 'invalida'
+                          ? 'font-semibold text-[var(--status-error)]'
+                          : 'text-[var(--text-muted)]'
+                      }
+                    >
+                      {row.localState}
+                    </span>
+                  </td>
+                  <td className="py-2.5 pr-4 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                    {row.localCount}
+                  </td>
+                  <td className="py-2.5 pr-4 font-mono">
+                    {row.remoteState ? (
+                      <span
+                        className={
+                          row.remoteState === 'preenchida'
+                            ? 'font-semibold text-[var(--status-success)]'
+                            : row.remoteState === 'invalida'
+                            ? 'font-semibold text-[var(--status-error)]'
+                            : row.remoteState === 'ausente'
+                            ? 'font-semibold text-[var(--status-warning)]'
+                            : 'text-[var(--text-muted)]'
+                        }
+                      >
+                        {row.remoteState}
+                      </span>
+                    ) : (
+                      <span className="text-[var(--text-muted)]">—</span>
+                    )}
+                  </td>
+                  <td className="py-2.5 pr-4 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                    {row.remoteCount !== null ? row.remoteCount : '—'}
+                  </td>
+                  <td className="py-2.5 pr-4">
+                    {row.remoteState ? (
+                      row.hasLocalOnlyData ? (
+                        <span className="font-semibold text-[var(--status-warning)]">
+                          Sim ({row.localOnlyCount + row.divergentCount})
+                        </span>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">Não</span>
+                      )
+                    ) : (
+                      <span className="text-[var(--text-muted)]">—</span>
+                    )}
+                  </td>
+                  <td className="py-2.5">
+                    {row.remoteState ? (
+                      row.hasRemoteOnlyData ? (
+                        <span className="font-semibold text-[var(--status-info)]">
+                          Sim ({row.remoteOnlyCount + row.divergentCount})
+                        </span>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">Não</span>
+                      )
+                    ) : (
+                      <span className="text-[var(--text-muted)]">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Conclusão e recomendação segura */}
+        {comparativeAudit && (
+          <div
+            className={`mt-4 rounded-xl border p-4 text-xs ${
+              comparativeAudit.hasLocalDataToPreserve &&
+              comparativeAudit.remoteIsEmpty
+                ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]'
+                : 'border-[var(--status-info-border)] bg-[var(--status-info-bg)]'
+            }`}
+          >
+            <div className="font-semibold text-[var(--text-primary)]">
+              {comparativeAudit.conclusionTitle}
+            </div>
+            <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
+              {comparativeAudit.conclusionDetail}
+            </p>
+            <p className="mt-2 leading-relaxed font-medium text-[var(--text-primary)]">
+              Recomendação segura: {comparativeAudit.safeRecommendation}
+            </p>
+            <p className="mt-2 text-[11px] text-[var(--text-muted)]">
+              Proteção ativa: nenhuma chave do localStorage foi modificada, nenhum
+              dado foi restaurado e nenhuma escrita (PATCH/POST) foi executada no
+              Google Drive.
+            </p>
+          </div>
+        )}
       </section>
 
       {/* Card 4: Regularização opcional do nome de backup antigo no Drive */}

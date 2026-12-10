@@ -35,9 +35,11 @@ import {
 } from './driveApi';
 import {
   BackupValidationError,
+  auditLocalVsDriveBackup,
   canonicalJsonStringify,
   computeBackupDataSha256,
   diagnoseIncompatibleBackup,
+  inspectLocalProgressStorage,
   validateAndSummarizeBackup,
 } from './backupService';
 import type { BackupDataPayload } from './types';
@@ -863,5 +865,141 @@ test('diagnoseIncompatibleBackup identifies legacy local backup format and count
   );
   assert.equal(diag.sha256Procedure.computedDataSha256, null);
 });
+
+test('inspectLocalProgressStorage inspects only the 7 progress keys and excludes sidebar preference', () => {
+  const accessedKeys: string[] = [];
+  const dataStore: Record<string, string> = {
+    exam_intel_sidebar_collapsed_v1: 'true',
+    exam_intel_custom_questions_v1: '[]',
+    exam_intel_performance_v1: JSON.stringify({
+      'ANSA 2026::96': { status: 'acerto', minhaResposta: 'CERTO', gabarito: 'CERTO', updatedAt: '2026-12-10T10:00:00Z' },
+    }),
+    exam_intel_student_attempts_v1: JSON.stringify([
+      { id: 'att-1', questionId: 'ANSA 2026::96', status: 'acerto', timestamp: '2026-12-10T10:00:00Z' },
+      { id: 'att-2', questionId: 'ANSA 2026::97', status: 'erro', timestamp: '2026-12-10T10:05:00Z' },
+    ]),
+    exam_intel_reasoning_overrides_v1: '{invalid-json',
+    // exam_intel_distractor_studies_v1 intentionally absent
+    exam_intel_simulados_attempts_v1: '[]',
+    exam_intel_cesgranrio14_study_v1: JSON.stringify({
+      21: { status: 'em_estudo', difficult: false, favorite: true, note: '', opened: true, updatedAt: '2026-12-10T10:00:00Z' },
+    }),
+  };
+
+  const mockStorage = {
+    getItem(key: string): string | null {
+      accessedKeys.push(key);
+      return key in dataStore ? dataStore[key] : null;
+    },
+  };
+
+  const audit = inspectLocalProgressStorage({ storage: mockStorage });
+  assert.equal(accessedKeys.includes('exam_intel_sidebar_collapsed_v1'), false);
+  assert.deepEqual(audit.excludedKeys, ['exam_intel_sidebar_collapsed_v1']);
+  assert.equal(audit.existingKeyCount, 6);
+  assert.equal(audit.totalRecords, 4);
+
+  const byKey = Object.fromEntries(audit.rows.map((r) => [r.key, r]));
+  assert.equal(byKey.customQuestions?.state, 'vazia');
+  assert.equal(byKey.performanceMap?.state, 'preenchida');
+  assert.equal(byKey.performanceMap?.count, 1);
+  assert.equal(byKey.studentAttempts?.count, 2);
+  assert.equal(byKey.reasoningOverrides?.state, 'invalida');
+  assert.equal(byKey.studiesMap?.state, 'ausente');
+  assert.equal(byKey.simuladoAttempts?.state, 'vazia');
+  assert.equal(byKey.cesgranrio14StudyMap?.state, 'preenchida');
+  assert.equal(byKey.cesgranrio14StudyMap?.count, 1);
+});
+
+test('auditLocalVsDriveBackup compares populated localStorage against empty legacy Drive file and detects bidirectional diffs', () => {
+  const localData = makeValidBackupData();
+  const mockStorage = {
+    getItem(key: string): string | null {
+      const map: Record<string, string> = {
+        exam_intel_custom_questions_v1: JSON.stringify(localData.customQuestions),
+        exam_intel_performance_v1: JSON.stringify(localData.performanceMap),
+        exam_intel_student_attempts_v1: JSON.stringify(localData.studentAttempts),
+        exam_intel_reasoning_overrides_v1: JSON.stringify(localData.reasoningOverrides),
+        exam_intel_distractor_studies_v1: JSON.stringify(localData.studiesMap),
+        exam_intel_simulados_attempts_v1: JSON.stringify(localData.simuladoAttempts),
+        exam_intel_cesgranrio14_study_v1: JSON.stringify(localData.cesgranrio14StudyMap),
+      };
+      return map[key] ?? null;
+    },
+  };
+
+  // Case A: Remote is empty legacy export (0 records in 5 structures, 2 structures absent)
+  const emptyLegacyRemote = {
+    schema: 'central-inteligencia-provas-backup',
+    version: 1,
+    exportedAt: '2026-12-09T20:00:00.000Z',
+    data: {
+      customQuestions: [],
+      performanceMap: {},
+      studentAttempts: [],
+      reasoningOverrides: {},
+      studiesMap: {},
+    },
+  };
+
+  const reportA = auditLocalVsDriveBackup({
+    fileId: '1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK',
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    remoteModifiedTime: '2026-12-10T09:00:00.000Z',
+    remoteRawText: JSON.stringify(emptyLegacyRemote),
+    remoteParsedJson: emptyLegacyRemote,
+    storage: mockStorage,
+  });
+
+  assert.equal(reportA.existingLocalStorageKeyCount, 7);
+  assert.equal(reportA.totalLocalRecords, 4);
+  assert.equal(reportA.totalRemoteRecords, 0);
+  assert.equal(reportA.hasLocalDataToPreserve, true);
+  assert.equal(reportA.remoteIsEmpty, true);
+  assert.equal(reportA.remoteIsIncomplete, true);
+
+  const byKeyA = Object.fromEntries(reportA.rows.map((r) => [r.key, r]));
+  assert.equal(byKeyA.performanceMap?.hasLocalOnlyData, true);
+  assert.equal(byKeyA.performanceMap?.hasRemoteOnlyData, false);
+  assert.equal(byKeyA.simuladoAttempts?.remoteState, 'ausente');
+  assert.equal(byKeyA.cesgranrio14StudyMap?.remoteState, 'ausente');
+  assert.ok(reportA.plainTextReport.includes('1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK'));
+  assert.ok(reportA.plainTextReport.includes('NÃO restaure o arquivo do Drive'));
+
+  // Case B: Bidirectional diff (remote has an extra performanceMap entry)
+  const remoteWithExtra = {
+    app: 'central-de-provas',
+    schemaVersion: 1,
+    data: {
+      ...localData,
+      performanceMap: {
+        ...localData.performanceMap,
+        'PETROBRAS 2023.1::10': {
+          status: 'erro',
+          minhaResposta: 'B',
+          gabarito: 'C',
+          updatedAt: '2026-12-10T10:15:00.000Z',
+        },
+      },
+      studentAttempts: [],
+    },
+  };
+
+  const reportB = auditLocalVsDriveBackup({
+    fileId: '1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK',
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    remoteModifiedTime: '2026-12-10T10:20:00.000Z',
+    remoteRawText: JSON.stringify(remoteWithExtra),
+    remoteParsedJson: remoteWithExtra,
+    storage: mockStorage,
+  });
+
+  const byKeyB = Object.fromEntries(reportB.rows.map((r) => [r.key, r]));
+  assert.equal(byKeyB.performanceMap?.hasRemoteOnlyData, true);
+  assert.equal(byKeyB.performanceMap?.remoteOnlyCount, 1);
+  assert.equal(byKeyB.studentAttempts?.hasLocalOnlyData, true);
+  assert.equal(byKeyB.studentAttempts?.localOnlyCount, 1);
+});
+
 
 

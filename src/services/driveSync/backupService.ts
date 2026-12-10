@@ -9,8 +9,13 @@ import type {
   BackupStructureKey,
   BackupStructureSummary,
   BackupValidationResult,
+  ComparativeStructureAuditRow,
   DetectedBackupFormat,
+  LocalStorageAuditResult,
+  LocalStructureAuditRow,
+  LocalVsDriveAuditReport,
   Sha256ValidationStatus,
+  StructurePresenceState,
 } from './types';
 
 export const EXPECTED_APP_ID = 'central-de-provas';
@@ -900,3 +905,387 @@ export async function diagnoseIncompatibleBackup(input: {
     plainTextReport: plainTextLines.join('\n'),
   };
 }
+
+export interface ReadOnlyStorageLike {
+  getItem(key: string): string | null;
+}
+
+const EXCLUDED_UI_PREF_KEYS = ['exam_intel_sidebar_collapsed_v1'];
+
+function resolveDefaultReadOnlyStorage(): ReadOnlyStorageLike {
+  if (typeof localStorage !== 'undefined') {
+    return localStorage;
+  }
+  return { getItem: () => null };
+}
+
+function classifyCollectionValue(
+  present: boolean,
+  parsed: unknown,
+  parseFailed: boolean,
+  expectedType: 'array' | 'object'
+): {
+  state: StructurePresenceState;
+  count: number;
+  arrayItems: unknown[];
+  objectMap: Record<string, unknown>;
+} {
+  if (!present) {
+    return { state: 'ausente', count: 0, arrayItems: [], objectMap: {} };
+  }
+  if (parseFailed) {
+    return { state: 'invalida', count: 0, arrayItems: [], objectMap: {} };
+  }
+  if (expectedType === 'array') {
+    if (!Array.isArray(parsed)) {
+      return { state: 'invalida', count: 0, arrayItems: [], objectMap: {} };
+    }
+    return {
+      state: parsed.length === 0 ? 'vazia' : 'preenchida',
+      count: parsed.length,
+      arrayItems: parsed,
+      objectMap: {},
+    };
+  }
+  if (!isPlainObject(parsed)) {
+    return { state: 'invalida', count: 0, arrayItems: [], objectMap: {} };
+  }
+  const keys = Object.keys(parsed);
+  return {
+    state: keys.length === 0 ? 'vazia' : 'preenchida',
+    count: keys.length,
+    arrayItems: [],
+    objectMap: parsed,
+  };
+}
+
+function indexArrayForDiff(items: unknown[]): Map<string, string> {
+  const result = new Map<string, string>();
+  const anonCounts = new Map<string, number>();
+
+  for (const item of items) {
+    const canonical = canonicalJsonStringify(item);
+    let key: string | null = null;
+    if (isPlainObject(item) && typeof item.id === 'string' && item.id.trim()) {
+      key = `id:${item.id.trim()}`;
+    }
+    if (!key) {
+      const idx = anonCounts.get(canonical) ?? 0;
+      anonCounts.set(canonical, idx + 1);
+      key = `anon:${idx}:${canonical}`;
+    }
+    result.set(key, canonical);
+  }
+  return result;
+}
+
+function diffArrayItems(
+  localItems: unknown[],
+  remoteItems: unknown[]
+): { localOnlyCount: number; remoteOnlyCount: number; divergentCount: number } {
+  const localMap = indexArrayForDiff(localItems);
+  const remoteMap = indexArrayForDiff(remoteItems);
+
+  let localOnlyCount = 0;
+  let remoteOnlyCount = 0;
+  let divergentCount = 0;
+
+  for (const [key, localVal] of localMap.entries()) {
+    if (!remoteMap.has(key)) {
+      localOnlyCount += 1;
+    } else if (remoteMap.get(key) !== localVal) {
+      divergentCount += 1;
+    }
+  }
+  for (const key of remoteMap.keys()) {
+    if (!localMap.has(key)) {
+      remoteOnlyCount += 1;
+    }
+  }
+  return { localOnlyCount, remoteOnlyCount, divergentCount };
+}
+
+function diffObjectMaps(
+  localMap: Record<string, unknown>,
+  remoteMap: Record<string, unknown>
+): { localOnlyCount: number; remoteOnlyCount: number; divergentCount: number } {
+  const localKeys = Object.keys(localMap);
+  const remoteKeys = Object.keys(remoteMap);
+  const remoteKeySet = new Set(remoteKeys);
+  const localKeySet = new Set(localKeys);
+
+  let localOnlyCount = 0;
+  let remoteOnlyCount = 0;
+  let divergentCount = 0;
+
+  for (const k of localKeys) {
+    if (!remoteKeySet.has(k)) {
+      localOnlyCount += 1;
+    } else if (
+      canonicalJsonStringify(localMap[k]) !==
+      canonicalJsonStringify(remoteMap[k])
+    ) {
+      divergentCount += 1;
+    }
+  }
+  for (const k of remoteKeys) {
+    if (!localKeySet.has(k)) {
+      remoteOnlyCount += 1;
+    }
+  }
+  return { localOnlyCount, remoteOnlyCount, divergentCount };
+}
+
+interface InternalLocalAuditBundle {
+  audit: LocalStorageAuditResult;
+  collections: Record<
+    BackupStructureKey,
+    ReturnType<typeof classifyCollectionValue>
+  >;
+}
+
+function inspectLocalProgressStorageInternal(
+  storage: ReadOnlyStorageLike
+): InternalLocalAuditBundle {
+  const inspectedAt = new Date().toISOString();
+  let existingKeyCount = 0;
+  let totalRecords = 0;
+
+  const rows: LocalStructureAuditRow[] = [];
+  const collections = {} as Record<
+    BackupStructureKey,
+    ReturnType<typeof classifyCollectionValue>
+  >;
+
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    let raw: string | null = null;
+    try {
+      raw = storage.getItem(spec.storageKey);
+    } catch {
+      raw = null;
+    }
+    const keyExists = raw !== null;
+    if (keyExists) {
+      existingKeyCount += 1;
+    }
+
+    const rawBytes = raw ? new TextEncoder().encode(raw).byteLength : 0;
+    let parsed: unknown = undefined;
+    let parseFailed = false;
+    if (raw !== null) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        parseFailed = true;
+      }
+    }
+
+    const classified = classifyCollectionValue(
+      keyExists,
+      parsed,
+      parseFailed,
+      spec.expectedType
+    );
+    collections[spec.key] = classified;
+    totalRecords += classified.count;
+
+    rows.push({
+      key: spec.key,
+      label: spec.label,
+      storageKey: spec.storageKey,
+      expectedType: spec.expectedType,
+      keyExists,
+      state: classified.state,
+      count: classified.count,
+      rawBytes,
+    });
+  }
+
+  return {
+    audit: {
+      inspectedAt,
+      existingKeyCount,
+      totalRecords,
+      excludedKeys: [...EXCLUDED_UI_PREF_KEYS],
+      rows,
+    },
+    collections,
+  };
+}
+
+/**
+ * Inspeciona exclusivamente as 7 chaves de progresso do estudante no localStorage
+ * (sem alterar nenhuma chave e excluindo preferências de interface).
+ */
+export function inspectLocalProgressStorage(options?: {
+  storage?: ReadOnlyStorageLike;
+}): LocalStorageAuditResult {
+  const storage = options?.storage ?? resolveDefaultReadOnlyStorage();
+  return inspectLocalProgressStorageInternal(storage).audit;
+}
+
+/**
+ * Executa auditoria comparativa 100% somente leitura entre o localStorage atual (7 chaves)
+ * e o arquivo JSON obtido do Google Drive via GET.
+ */
+export function auditLocalVsDriveBackup(input: {
+  fileId: string;
+  fileName: string;
+  remoteModifiedTime?: string;
+  remoteRawText: string;
+  remoteParsedJson: unknown;
+  storage?: ReadOnlyStorageLike;
+}): LocalVsDriveAuditReport {
+  const auditedAt = new Date().toISOString();
+  const storage = input.storage ?? resolveDefaultReadOnlyStorage();
+  const localBundle = inspectLocalProgressStorageInternal(storage);
+  const remoteFileSizeBytes = new TextEncoder().encode(
+    input.remoteRawText
+  ).byteLength;
+
+  const remoteRoot = isPlainObject(input.remoteParsedJson)
+    ? input.remoteParsedJson
+    : null;
+  const remoteData =
+    remoteRoot && isPlainObject(remoteRoot.data) ? remoteRoot.data : null;
+
+  let totalRemoteRecords = 0;
+  const rows: ComparativeStructureAuditRow[] = [];
+
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    const localRow = localBundle.audit.rows.find((r) => r.key === spec.key)!;
+    const localCol = localBundle.collections[spec.key];
+
+    const remotePresent = Boolean(remoteData && spec.key in remoteData);
+    const remoteRawVal = remoteData ? remoteData[spec.key] : undefined;
+    const remoteCol = classifyCollectionValue(
+      remotePresent,
+      remoteRawVal,
+      false,
+      spec.expectedType
+    );
+    totalRemoteRecords += remoteCol.count;
+
+    const diff =
+      spec.expectedType === 'array'
+        ? diffArrayItems(localCol.arrayItems, remoteCol.arrayItems)
+        : diffObjectMaps(localCol.objectMap, remoteCol.objectMap);
+
+    rows.push({
+      key: spec.key,
+      label: spec.label,
+      storageKey: spec.storageKey,
+      expectedType: spec.expectedType,
+      localKeyExists: localRow.keyExists,
+      localState: localRow.state,
+      remoteState: remoteCol.state,
+      localCount: localCol.count,
+      remoteCount: remoteCol.count,
+      localOnlyCount: diff.localOnlyCount,
+      remoteOnlyCount: diff.remoteOnlyCount,
+      divergentCount: diff.divergentCount,
+      hasLocalOnlyData: diff.localOnlyCount > 0 || diff.divergentCount > 0,
+      hasRemoteOnlyData: diff.remoteOnlyCount > 0 || diff.divergentCount > 0,
+    });
+  }
+
+  const totalLocalRecords = localBundle.audit.totalRecords;
+  const hasLocalDataToPreserve = totalLocalRecords > 0;
+  const remoteIsEmpty = totalRemoteRecords === 0;
+  const remoteIsIncomplete =
+    rows.some((r) => r.remoteState === 'ausente' || r.remoteState === 'invalida') ||
+    rows.some((r) => r.hasLocalOnlyData);
+
+  const anyLocalOnly = rows.some((r) => r.hasLocalOnlyData);
+  const anyRemoteOnly = rows.some((r) => r.hasRemoteOnlyData);
+
+  let conclusionTitle: string;
+  let conclusionDetail: string;
+  let safeRecommendation: string;
+
+  if (hasLocalDataToPreserve && remoteIsEmpty) {
+    conclusionTitle =
+      'Atenção: o navegador atual possui dados reais de estudo e o backup no Drive está vazio';
+    conclusionDetail = `Existem ${totalLocalRecords} registro(s) salvos localmente nas estruturas do navegador (${localBundle.audit.existingKeyCount}/7 chaves presentes), enquanto o arquivo ${input.fileName} no Google Drive possui 0 registro(s) reconhecido(s) (formato legado/incompleto). Esses dados locais precisam ser preservados.`;
+    safeRecommendation =
+      'NÃO restaure o arquivo do Drive sobre o navegador. Primeiro garanta uma cópia de segurança local ("Backup JSON") e, somente após sua autorização explícita, gere/atualize o arquivo no Drive no formato oficial v1 (app: "central-de-provas") a partir dos dados locais preservados.';
+  } else if (!hasLocalDataToPreserve && remoteIsEmpty) {
+    conclusionTitle =
+      'Sem registros locais nem remotos nas sete estruturas de progresso';
+    conclusionDetail = `Tanto o navegador atual (${totalLocalRecords} registro(s)) quanto o arquivo ${input.fileName} no Google Drive (${totalRemoteRecords} registro(s)) estão vazios nas 7 estruturas auditadas.`;
+    safeRecommendation =
+      'Se você possui progresso salvo em outro computador ou navegador, abra esse ambiente e exporte/valide os dados antes de gravar no Drive. Caso deseje apenas regularizar o arquivo vazio do Drive para o formato oficial v1, aguarde a etapa de migração autorizada.';
+  } else if (anyLocalOnly && !anyRemoteOnly) {
+    conclusionTitle =
+      'O navegador local está mais completo que o arquivo no Google Drive';
+    conclusionDetail = `O navegador atual possui ${totalLocalRecords} registro(s) (incluindo dados ausentes no Drive), enquanto o arquivo remoto possui ${totalRemoteRecords} registro(s).`;
+    safeRecommendation =
+      'Preserve integralmente os dados deste navegador. Nunca sobrescreva o localStorage com o arquivo remoto antes de consolidar/enviar o progresso local após sua autorização.';
+  } else if (!anyLocalOnly && anyRemoteOnly) {
+    conclusionTitle =
+      'O Google Drive possui registros que ainda não estão neste navegador';
+    conclusionDetail = `O arquivo remoto possui ${totalRemoteRecords} registro(s), incluindo itens ausentes localmente (${totalLocalRecords} registro(s) no navegador).`;
+    safeRecommendation =
+      'Não sobrescreva o arquivo do Drive com o estado local. Após validar o conteúdo remoto e sua autorização, os dados do Drive poderão ser mesclados/restaurados com segurança.';
+  } else if (anyLocalOnly && anyRemoteOnly) {
+    conclusionTitle =
+      'Divergência bidirecional: existem registros exclusivos no navegador e no Drive';
+    conclusionDetail = `Existem ${totalLocalRecords} registro(s) locais e ${totalRemoteRecords} registro(s) remotos, com diferenças nos dois lados.`;
+    safeRecommendation =
+      'Nenhuma gravação ou sobrescrita automática deve ser feita. Na próxima etapa autorizada, execute uma mesclagem conservadora (união sem perda) preservando registros locais e remotos.';
+  } else {
+    conclusionTitle =
+      'Dados locais e backup no Google Drive estão equivalentes nas sete estruturas';
+    conclusionDetail = `Local (${totalLocalRecords} registro(s)) e Drive (${totalRemoteRecords} registro(s)) possuem o mesmo conteúdo nas 7 estruturas auditadas.`;
+    safeRecommendation =
+      remoteIsIncomplete
+        ? 'O conteúdo das coleções coincide, restando apenas regularizar o envelope v1 (app: "central-de-provas") quando você autorizar.'
+        : 'Nenhuma ação corretiva urgente é necessária; os dados locais e remotos estão alinhados.';
+  }
+
+  const plainTextLines = [
+    '=== AUDITORIA COMPARATIVA: DADOS LOCAIS (localStorage) x GOOGLE DRIVE (SOMENTE LEITURA) ===',
+    `Data da auditoria: ${auditedAt}`,
+    `Arquivo no Drive: ${input.fileName} (File ID: ${input.fileId})`,
+    `Última modificação no Drive: ${input.remoteModifiedTime ?? 'Não informada'} | Tamanho: ${remoteFileSizeBytes} bytes`,
+    `Chaves localStorage existentes (das 7 auditadas): ${localBundle.audit.existingKeyCount}/7 (excluída preferência de UI: ${EXCLUDED_UI_PREF_KEYS.join(', ')})`,
+    `Total de registros locais: ${totalLocalRecords}`,
+    `Total de registros remotos (Drive): ${totalRemoteRecords}`,
+    '',
+    'COMPARATIVO DAS 7 ESTRUTURAS:',
+    ...rows.map(
+      (r) =>
+        `- ${r.label} [${r.storageKey}]: Local=${r.localCount} (${r.localState}, chave ${r.localKeyExists ? 'presente' : 'ausente'}) | Drive=${r.remoteCount} (${r.remoteState}) | Apenas local=${r.hasLocalOnlyData ? `SIM (${r.localOnlyCount + r.divergentCount})` : 'NÃO'} | Apenas Drive=${r.hasRemoteOnlyData ? `SIM (${r.remoteOnlyCount + r.divergentCount})` : 'NÃO'}`
+    ),
+    '',
+    'CONCLUSÃO:',
+    `- ${conclusionTitle}`,
+    `- ${conclusionDetail}`,
+    '',
+    'RECOMENDAÇÃO SEGURA:',
+    `- ${safeRecommendation}`,
+    '',
+    'PROTEÇÃO GARANTIDA:',
+    '- Nenhuma chave do localStorage foi alterada, nenhum dado foi restaurado, nenhum PATCH/POST foi executado no Drive e a autenticação OAuth permaneceu inalterada.',
+  ];
+
+  return {
+    auditedAt,
+    fileId: input.fileId,
+    fileName: input.fileName,
+    remoteModifiedTime: input.remoteModifiedTime ?? null,
+    remoteFileSizeBytes,
+    existingLocalStorageKeyCount: localBundle.audit.existingKeyCount,
+    totalLocalRecords,
+    totalRemoteRecords,
+    rows,
+    hasLocalDataToPreserve,
+    remoteIsEmpty,
+    remoteIsIncomplete,
+    conclusionTitle,
+    conclusionDetail,
+    safeRecommendation,
+    plainTextReport: plainTextLines.join('\n'),
+  };
+}
+

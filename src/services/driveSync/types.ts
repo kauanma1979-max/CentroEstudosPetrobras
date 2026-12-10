@@ -207,3 +207,61 @@ export interface BackupCompatibilityDiagnostic {
   plainTextReport: string;
 }
 
+export type StructurePresenceState = 'vazia' | 'preenchida' | 'ausente' | 'invalida';
+
+export interface LocalStructureAuditRow {
+  key: BackupStructureKey;
+  label: string;
+  storageKey: string;
+  expectedType: 'array' | 'object';
+  keyExists: boolean;
+  state: StructurePresenceState;
+  count: number;
+  rawBytes: number;
+}
+
+export interface LocalStorageAuditResult {
+  inspectedAt: string;
+  existingKeyCount: number;
+  totalRecords: number;
+  excludedKeys: string[];
+  rows: LocalStructureAuditRow[];
+}
+
+export interface ComparativeStructureAuditRow {
+  key: BackupStructureKey;
+  label: string;
+  storageKey: string;
+  expectedType: 'array' | 'object';
+  localKeyExists: boolean;
+  localState: StructurePresenceState;
+  remoteState: StructurePresenceState;
+  localCount: number;
+  remoteCount: number;
+  localOnlyCount: number;
+  remoteOnlyCount: number;
+  divergentCount: number;
+  hasLocalOnlyData: boolean;
+  hasRemoteOnlyData: boolean;
+}
+
+export interface LocalVsDriveAuditReport {
+  auditedAt: string;
+  fileId: string;
+  fileName: string;
+  remoteModifiedTime: string | null;
+  remoteFileSizeBytes: number;
+  existingLocalStorageKeyCount: number;
+  totalLocalRecords: number;
+  totalRemoteRecords: number;
+  rows: ComparativeStructureAuditRow[];
+  hasLocalDataToPreserve: boolean;
+  remoteIsEmpty: boolean;
+  remoteIsIncomplete: boolean;
+  conclusionTitle: string;
+  conclusionDetail: string;
+  safeRecommendation: string;
+  plainTextReport: string;
+}
+
+
