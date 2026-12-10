@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { Component, useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   FileCheck2,
   FolderSearch,
   KeyRound,
@@ -27,7 +28,10 @@ import {
   requestGoogleDriveAuthorization,
 } from '../services/driveSync/googleAuth';
 import {
+  GooglePickerError,
+  cleanupPickerOverlay,
   clearLinkedDriveFileMeta,
+  detectCrossOriginFrameContext,
   openOfficialBackupPicker,
   readLinkedDriveFileMeta,
   saveLinkedDriveFileMeta,
@@ -80,7 +84,77 @@ function maskClientId(clientId: string): string {
   }`;
 }
 
+interface PickerDiagnosticState {
+  stage: string;
+  code: string;
+  technicalMessage: string;
+  guidance: string;
+}
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class BackupSyncErrorBoundary extends Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch() {
+    cleanupPickerOverlay();
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <section
+          role="alert"
+          className="ui-card border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-5 text-sm text-[var(--status-error)]"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" />
+            <div className="min-w-0 space-y-2">
+              <h2 className="font-semibold">
+                Falha de renderização na tela Backup e sincronização
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Etapa: Renderização do componente · Código: REACT_RENDER_ERROR
+              </p>
+              <p className="rounded bg-white/80 px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)]">
+                {this.state.error.message || 'Erro inesperado de interface.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => this.setState({ error: null })}
+                className="ui-btn-secondary"
+              >
+                <RefreshCw className="h-4 w-4" />
+                <span>Tentar novamente</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
 export function BackupSyncView() {
+  return (
+    <BackupSyncErrorBoundary>
+      <BackupSyncViewContent />
+    </BackupSyncErrorBoundary>
+  );
+}
+
+function BackupSyncViewContent() {
   const [authState, setAuthState] = useState<GoogleAuthStateSnapshot>(() =>
     getAuthStateSnapshot()
   );
@@ -98,12 +172,17 @@ export function BackupSyncView() {
     type: 'success' | 'error' | 'info';
     message: string;
   } | null>(null);
+  const [pickerDiagnostic, setPickerDiagnostic] =
+    useState<PickerDiagnosticState | null>(null);
   const [originCopied, setOriginCopied] = useState(false);
 
   const oauthConfigured = hasGoogleOAuthConfig(GOOGLE_DRIVE_CONFIG);
   const pickerConfigured = hasGooglePickerConfig(GOOGLE_DRIVE_CONFIG);
   const missingConfigFields = getMissingDriveConfigFields(GOOGLE_DRIVE_CONFIG);
 
+  const frameContext = detectCrossOriginFrameContext();
+  const runtimeHref =
+    typeof window !== 'undefined' ? window.location.href : '';
   const runtimeOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'Indisponível';
   const runtimeHostname =
@@ -139,6 +218,12 @@ export function BackupSyncView() {
     window.setTimeout(() => setOriginCopied(false), 2500);
   };
 
+  useEffect(() => {
+    return () => {
+      cleanupPickerOverlay();
+    };
+  }, []);
+
   // Atualiza contagem regressiva e detecta expiração do token em memória.
   useEffect(() => {
     if (!authState.connected) return;
@@ -151,6 +236,7 @@ export function BackupSyncView() {
   const handleConnectGoogle = async () => {
     setBusyAction('auth');
     setFeedback(null);
+    setPickerDiagnostic(null);
     try {
       await requestGoogleDriveAuthorization({ prompt: 'select_account' });
       const snapshot = getAuthStateSnapshot();
@@ -181,6 +267,7 @@ export function BackupSyncView() {
     try {
       await disconnectGoogleDrive(true);
       setAuthState(getAuthStateSnapshot());
+      setPickerDiagnostic(null);
       setFeedback({
         type: 'info',
         message:
@@ -195,6 +282,12 @@ export function BackupSyncView() {
     const token = getActiveAccessToken();
     if (!token) {
       setAuthState(getAuthStateSnapshot());
+      setPickerDiagnostic({
+        stage: 'Validação de autorização OAuth',
+        code: 'AUTH_REQUIRED',
+        technicalMessage: 'Access token OAuth ausente ou expirado em memória.',
+        guidance: 'Clique em "Conectar Google" no card 1 e tente abrir o seletor novamente.',
+      });
       setFeedback({
         type: 'error',
         message:
@@ -205,24 +298,53 @@ export function BackupSyncView() {
 
     setBusyAction('picker');
     setFeedback(null);
+    setPickerDiagnostic(null);
     try {
       const selected = await openOfficialBackupPicker({ accessToken: token });
       saveLinkedDriveFileMeta(selected);
       setLinkedFile(selected);
       setRemoteMeta(null);
       setValidationResult(null);
+      setPickerDiagnostic(null);
       setFeedback({
         type: 'success',
         message: `Arquivo oficial "${selected.fileName}" selecionado (File ID capturado). Nenhuma alteração foi feita no arquivo.`,
       });
     } catch (err) {
-      setFeedback({
-        type: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Erro ao selecionar arquivo no Google Picker.',
-      });
+      if (err instanceof GooglePickerError) {
+        if (err.code === 'CANCELLED') {
+          setPickerDiagnostic(null);
+          setFeedback({
+            type: 'info',
+            message: err.message,
+          });
+        } else {
+          setPickerDiagnostic({
+            stage: err.stage,
+            code: err.code,
+            technicalMessage: err.technicalMessage,
+            guidance: err.guidance,
+          });
+          setFeedback({
+            type: 'error',
+            message: err.message,
+          });
+        }
+      } else {
+        const technicalMessage =
+          err instanceof Error ? err.message : String(err || 'Erro desconhecido');
+        setPickerDiagnostic({
+          stage: 'Abertura do Google Picker',
+          code: 'PICKER_UNKNOWN_ERROR',
+          technicalMessage,
+          guidance:
+            'Verifique sua conexão e as permissões do navegador para docs.google.com e tente novamente.',
+        });
+        setFeedback({
+          type: 'error',
+          message: technicalMessage || 'Erro ao selecionar arquivo no Google Picker.',
+        });
+      }
     } finally {
       setBusyAction(null);
     }
@@ -425,6 +547,65 @@ export function BackupSyncView() {
         </div>
       )}
 
+      {/* Diagnóstico estruturado de erro ao abrir o Google Picker */}
+      {pickerDiagnostic && (
+        <section
+          aria-label="Diagnóstico técnico do Google Picker"
+          role="alert"
+          className="ui-card border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-4 sm:p-5"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--status-error)]" />
+            <div className="min-w-0 flex-1 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[var(--status-error)]">
+                  Diagnóstico da falha no Google Picker
+                </h2>
+                <span className="rounded border border-[var(--status-error-border)] bg-white px-2 py-0.5 font-mono font-semibold text-[var(--status-error)]">
+                  Código: {pickerDiagnostic.code}
+                </span>
+              </div>
+
+              <dl className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="rounded-lg border border-[var(--status-error-border)] bg-white/90 p-2.5">
+                  <dt className="text-[var(--text-muted)]">Etapa da falha</dt>
+                  <dd className="mt-1 font-medium text-[var(--text-primary)]">
+                    {pickerDiagnostic.stage}
+                  </dd>
+                </div>
+                <div className="rounded-lg border border-[var(--status-error-border)] bg-white/90 p-2.5">
+                  <dt className="text-[var(--text-muted)]">Orientação para nova tentativa</dt>
+                  <dd className="mt-1 text-[var(--text-secondary)]">
+                    {pickerDiagnostic.guidance}
+                  </dd>
+                </div>
+              </dl>
+
+              <div className="rounded-lg border border-[var(--status-error-border)] bg-white/90 p-2.5">
+                <div className="text-[var(--text-muted)]">Mensagem técnica original</div>
+                <div className="mt-1 break-words font-mono text-[11px] text-[var(--text-primary)]">
+                  {pickerDiagnostic.technicalMessage}
+                </div>
+              </div>
+
+              {pickerDiagnostic.code === 'IFRAME_BLOCKED' && runtimeHref && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <a
+                    href={runtimeHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ui-btn-primary"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    <span>Abrir aplicação em nova aba</span>
+                  </a>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Grid principal: Passo 1 (Conexão) e Passo 2 (Arquivo) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Card 1: Autenticação Google */}
@@ -537,6 +718,30 @@ export function BackupSyncView() {
                 </dd>
               </div>
             </dl>
+
+            {frameContext.isCrossOriginTop && (
+              <div className="rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3 text-xs text-[var(--text-secondary)]">
+                <p className="font-semibold text-[var(--status-warning)]">
+                  Preview embutido detectado (iframe aninhado)
+                </p>
+                <p className="mt-1 leading-relaxed">
+                  O Google Picker (<span className="font-mono">docs.google.com/picker</span>)
+                  exige abertura fora de iframe aninhado para evitar bloqueio de{' '}
+                  <span className="font-mono">frame-ancestors</span> e tela branca.
+                </p>
+                {runtimeHref && (
+                  <a
+                    href={runtimeHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ui-btn-secondary mt-2.5 inline-flex"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Abrir em nova aba para usar o Picker</span>
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="mt-5 flex flex-wrap items-center gap-2.5 border-t border-[var(--border-subtle)] pt-4">

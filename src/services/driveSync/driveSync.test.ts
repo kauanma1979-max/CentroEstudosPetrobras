@@ -20,7 +20,11 @@ import {
   requestGoogleDriveAuthorization,
   setInMemoryAuthSessionForTest,
 } from './googleAuth';
-import { validateSelectedOfficialFile } from './googlePicker';
+import {
+  GooglePickerError,
+  openOfficialBackupPicker,
+  validateSelectedOfficialFile,
+} from './googlePicker';
 import {
   DriveApiError,
   readOfficialBackupFromDrive,
@@ -190,6 +194,206 @@ test('googlePicker accepts exact CENTRAL_DE_PROVAS_BACKUP.json and rejects any d
     () => validateSelectedOfficialFile(null),
     (err: unknown) => (err as { code?: string }).code === 'INVALID_SELECTION'
   );
+});
+
+test('openOfficialBackupPicker configures PickerBuilder with setOrigin, setSize, handles error, timeout cleanup, and cross-origin iframe block', async () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const recorded: {
+    viewId?: string;
+    includeFolders?: boolean;
+    selectFolderEnabled?: boolean;
+    query?: string;
+    token?: string;
+    developerKey?: string;
+    appId?: string;
+    origin?: string;
+    size?: { width: number; height: number };
+    shown?: boolean;
+    hiddenOnCleanup?: boolean;
+    disposedOnCleanup?: boolean;
+  } = {};
+
+  let callbackFn: ((data: Record<string, unknown>) => void) | null = null;
+  let nextAction: 'picked' | 'error' | 'hang' = 'picked';
+
+  class FakeDocsView {
+    constructor(viewId?: string) {
+      recorded.viewId = viewId;
+    }
+    setIncludeFolders(include: boolean) {
+      recorded.includeFolders = include;
+      return this;
+    }
+    setSelectFolderEnabled(enable: boolean) {
+      recorded.selectFolderEnabled = enable;
+      return this;
+    }
+    setQuery(query: string) {
+      recorded.query = query;
+      return this;
+    }
+  }
+
+  class FakePickerBuilder {
+    addView() {
+      return this;
+    }
+    setOAuthToken(token: string) {
+      recorded.token = token;
+      return this;
+    }
+    setDeveloperKey(apiKey: string) {
+      recorded.developerKey = apiKey;
+      return this;
+    }
+    setAppId(appId: string) {
+      recorded.appId = appId;
+      return this;
+    }
+    setOrigin(origin: string) {
+      recorded.origin = origin;
+      return this;
+    }
+    setSize(width: number, height: number) {
+      recorded.size = { width, height };
+      return this;
+    }
+    setTitle() {
+      return this;
+    }
+    setCallback(cb: (data: Record<string, unknown>) => void) {
+      callbackFn = cb;
+      return this;
+    }
+    build() {
+      return {
+        setVisible(visible: boolean) {
+          if (visible) {
+            recorded.shown = true;
+            if (nextAction === 'picked') {
+              callbackFn?.({ action: 'loaded' });
+              callbackFn?.({
+                action: 'picked',
+                docs: [
+                  {
+                    id: 'drive-file-official-id',
+                    name: OFFICIAL_BACKUP_FILENAME,
+                    mimeType: 'application/json',
+                  },
+                ],
+              });
+            } else if (nextAction === 'error') {
+              callbackFn?.({ action: 'error' });
+            }
+          } else {
+            recorded.hiddenOnCleanup = true;
+          }
+        },
+        dispose() {
+          recorded.disposedOnCleanup = true;
+        },
+      };
+    }
+  }
+
+  const standaloneSelf = { id: 'self' };
+  const baseMockWindow = {
+    self: standaloneSelf as unknown,
+    top: standaloneSelf as unknown,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: {
+      protocol: 'http:',
+      host: 'localhost:3000',
+      origin: 'http://localhost:3000',
+    } as Record<string, unknown>,
+    google: {
+      picker: {
+        ViewId: { DOCS: 'all' },
+        Action: { PICKED: 'picked', CANCEL: 'cancel', LOADED: 'loaded', ERROR: 'error' },
+        Response: { ACTION: 'action', DOCUMENTS: 'docs' },
+        Document: { ID: 'id', NAME: 'name', MIME_TYPE: 'mimeType' },
+        DocsView: FakeDocsView,
+        PickerBuilder: FakePickerBuilder,
+      },
+    },
+  };
+  (globalThis as { window?: unknown }).window = baseMockWindow;
+
+  try {
+    const selected = await openOfficialBackupPicker({
+      accessToken: 'oauth-token-123',
+    });
+
+    assert.equal(selected.fileId, 'drive-file-official-id');
+    assert.equal(selected.fileName, OFFICIAL_BACKUP_FILENAME);
+    assert.equal(recorded.viewId, 'all');
+    assert.equal(recorded.includeFolders, true);
+    assert.equal(recorded.selectFolderEnabled, false);
+    assert.equal(recorded.query, OFFICIAL_BACKUP_FILENAME);
+    assert.equal(recorded.token, 'oauth-token-123');
+    assert.equal(recorded.developerKey, GOOGLE_DRIVE_CONFIG.pickerApiKey);
+    assert.equal(recorded.appId, GOOGLE_DRIVE_CONFIG.projectNumber);
+    assert.equal(recorded.origin, 'http://localhost:3000');
+    assert.deepEqual(recorded.size, { width: 980, height: 620 });
+    assert.equal(recorded.shown, true);
+    assert.equal(recorded.hiddenOnCleanup, true);
+    assert.equal(recorded.disposedOnCleanup, true);
+
+    nextAction = 'error';
+    await assert.rejects(
+      () => openOfficialBackupPicker({ accessToken: 'oauth-token-123' }),
+      (err: unknown) =>
+        err instanceof GooglePickerError &&
+        err.code === 'PICKER_RUNTIME_ERROR' &&
+        err.stage.length > 0 &&
+        err.technicalMessage.length > 0
+    );
+
+    // Silent iframe block (never emits Action.LOADED) cleans up overlay and rejects cleanly
+    nextAction = 'hang';
+    recorded.hiddenOnCleanup = false;
+    recorded.disposedOnCleanup = false;
+    await assert.rejects(
+      () =>
+        openOfficialBackupPicker({
+          accessToken: 'oauth-token-123',
+          modalLoadTimeoutMs: 25,
+        }),
+      (err: unknown) =>
+        err instanceof GooglePickerError && err.code === 'PICKER_LOAD_TIMEOUT'
+    );
+    assert.equal(recorded.hiddenOnCleanup, true);
+    assert.equal(recorded.disposedOnCleanup, true);
+
+    // Nested cross-origin iframe (AI Studio Preview) fails cleanly before mounting white overlay
+    recorded.shown = false;
+    (globalThis as { window?: unknown }).window = {
+      ...baseMockWindow,
+      self: { id: 'preview-frame' },
+      top: { id: 'aistudio-top' },
+      location: {
+        protocol: 'https:',
+        host: 'ais-dev-example.run.app',
+        origin: 'https://ais-dev-example.run.app',
+        ancestorOrigins: ['https://aistudio.google.com'],
+      },
+    };
+    await assert.rejects(
+      () => openOfficialBackupPicker({ accessToken: 'oauth-token-123' }),
+      (err: unknown) =>
+        err instanceof GooglePickerError &&
+        err.code === 'IFRAME_BLOCKED' &&
+        err.stage.includes('iframe')
+    );
+    assert.equal(recorded.shown, false);
+  } finally {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  }
 });
 
 test('driveApi reads metadata and JSON via GET only and handles auth, permission, not-found, and network failures', async () => {
