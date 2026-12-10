@@ -1006,7 +1006,57 @@ test('Full 310-question database audit: zero PUA/control glyphs, clean equations
   assert.ok((ansa43.statementWithoutNumber || '').includes("v = [(2kq²/m)(1/d' − 1/d)]^(1/2)"));
 });
 
+test('structural guard: zero Firebase/VITE_/ClientSecret artifacts exist and all 7 user storage keys are preserved', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')) as {
+    dependencies?: Record<string, string>;
+  };
+  assert.equal(pkg.dependencies?.[['fire', 'base'].join('')], undefined);
 
+  const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf8');
+  const simuladoSource = fs.readFileSync(path.resolve('src/utils/simuladoEngine.ts'), 'utf8');
+  const cg14Source = fs.readFileSync(path.resolve('src/utils/cesgranrio14Formulas.ts'), 'utf8');
+  const combinedSource = `${appSource}\n${simuladoSource}\n${cg14Source}`;
 
+  const preservedKeys = [
+    'exam_intel_custom_questions_v1',
+    'exam_intel_performance_v1',
+    'exam_intel_student_attempts_v1',
+    'exam_intel_reasoning_overrides_v1',
+    'exam_intel_distractor_studies_v1',
+    'exam_intel_simulados_attempts_v1',
+    'exam_intel_cesgranrio14_study_v1',
+  ];
+  for (const key of preservedKeys) {
+    assert.ok(combinedSource.includes(key), `Missing preserved storage key: ${key}`);
+  }
 
+  const forbiddenTokens = [
+    ['fire', 'base'].join(''),
+    ['VITE_', 'GOOGLE'].join(''),
+    ['client_', 'secret'].join(''),
+  ];
 
+  const scanDir = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...scanDir(full));
+      } else if (/\.(ts|tsx|css|html)$/.test(entry.name) && !entry.name.endsWith('.test.ts')) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+
+  for (const file of [...scanDir(path.resolve('src')), path.resolve('index.html')]) {
+    const content = fs.readFileSync(file, 'utf8');
+    for (const token of forbiddenTokens) {
+      assert.equal(
+        content.includes(token),
+        false,
+        `Unexpected forbidden token "${token}" found in ${file}`
+      );
+    }
+  }
+});

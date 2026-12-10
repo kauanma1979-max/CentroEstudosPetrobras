@@ -1,1721 +1,767 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
+  AlertCircle,
+  Check,
   CheckCircle2,
-  Cloud,
-  CloudDownload,
-  CloudUpload,
+  Copy,
   FileCheck2,
-  History,
-  Link2,
-  LogIn,
+  FolderSearch,
+  KeyRound,
   LogOut,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
+  Unlink,
 } from 'lucide-react';
-import type { Auth, User } from 'firebase/auth';
-import type { QuestionRecord } from '../types/exam';
-import type {
-  BackupSyncData,
-  BackupSyncMetadata,
-  BackupSyncState,
-  PreservedBackupFields,
-} from '../services/backupSync/types';
 import {
-  hashBackupData,
-} from '../services/backupSync/schema';
-import {
-  listSafetySnapshots,
-  readPreservedFields,
-  readSafetySnapshot,
-  readSyncMetadata,
-  savePreservedFields,
-  saveSafetySnapshot,
-  type SafetySnapshotSummary,
-  writeSyncMetadata,
-} from '../services/backupSync/backupStore';
-import {
-  DriveApiError,
+  GOOGLE_DRIVE_CONFIG,
   OFFICIAL_BACKUP_FILENAME,
-} from '../services/backupSync/driveApi';
+  OFFICIAL_DRIVE_SCOPE,
+  getMissingDriveConfigFields,
+  hasGoogleOAuthConfig,
+  hasGooglePickerConfig,
+} from '../services/driveSync/driveConfig';
 import {
-  disconnectFirebaseUser,
-  getCentralFirebaseAuth,
-  getFirebaseMissingConfig,
-  isFirebaseConfigured,
-  signInWithGoogle,
-  subscribeToCentralAuth,
-} from '../services/backupSync/firebaseClient';
+  disconnectGoogleDrive,
+  getActiveAccessToken,
+  getAuthStateSnapshot,
+  requestGoogleDriveAuthorization,
+} from '../services/driveSync/googleAuth';
 import {
-  clearDriveAccessToken,
-  getDriveTokenExpiry,
-  getValidDriveAccessToken,
-  hasGoogleDriveOAuthConfig,
-  requestDriveAccessToken,
-} from '../services/backupSync/googleIdentity';
-import {
-  hasGoogleDrivePickerConfig,
-  pickOfficialBackupFile,
-} from '../services/backupSync/googlePicker';
-import {
-  deriveBackupUiControls,
-  deriveSyncStateAfterAuthChange,
-} from '../services/backupSync/uiStateMachine';
-import {
-  classifyBackupState,
-  isBackupDataEmpty,
-  mergePreservedFields,
-  type SyncClassification,
-} from '../services/backupSync/syncEngine';
-import {
-  BACKUP_AUTOSAVE_ENABLED,
-  BACKUP_AUTOSAVE_INTERVAL_MS,
-  buildUpdatedMetadata,
-  confirmPendingFileLink,
-  createOrLinkOfficialBackupFile,
-  executeSyncCycle,
-  preparePendingFileLink,
-  prepareSafeMerge,
-  readRemoteSnapshot,
-  writeBackupToDriveWithGuard,
-  type PendingLinkCandidate,
-  type PendingLinkDecision,
-  type RemoteBackupSnapshot,
-} from '../services/backupSync/syncController';
+  clearLinkedDriveFileMeta,
+  openOfficialBackupPicker,
+  readLinkedDriveFileMeta,
+  saveLinkedDriveFileMeta,
+} from '../services/driveSync/googlePicker';
+import { DriveApiError, readOfficialBackupFromDrive } from '../services/driveSync/driveApi';
+import { validateAndSummarizeBackup } from '../services/driveSync/backupService';
+import type {
+  BackupValidationResult,
+  DriveRemoteFileMetadata,
+  DriveSelectedFileMetadata,
+  GoogleAuthStateSnapshot,
+} from '../services/driveSync/types';
 
-const AUTOSAVE_INTERVAL_MS = BACKUP_AUTOSAVE_INTERVAL_MS;
-/**
- * Desativado temporariamente para a homologação inicial.
- * Para reativar o autosave de 20 minutos posteriormente mediante autorização, altere BACKUP_AUTOSAVE_ENABLED para true.
- */
-const AUTOSAVE_ENABLED = BACKUP_AUTOSAVE_ENABLED;
-
-export interface BackupSyncInitialViewState {
-  authAvailable?: boolean;
-  authLoading?: boolean;
-  userEmail?: string | null;
-  driveAuthorized?: boolean;
-  metadata?: BackupSyncMetadata;
-  busyLabel?: string;
-  syncState?: BackupSyncState;
-  isOnline?: boolean;
-  hasPendingLink?: boolean;
+function formatDurationSeconds(totalSeconds: number): string {
+  if (totalSeconds <= 0) return '0s';
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  if (mins <= 0) return `${secs}s`;
+  return `${mins}min ${String(secs).padStart(2, '0')}s`;
 }
 
-interface BackupSyncViewProps {
-  data: BackupSyncData;
-  baseQuestions: QuestionRecord[];
-  onApplyData: (
-    data: BackupSyncData,
-    fields: PreservedBackupFields,
-    reason: string,
-    remoteDocument?: unknown,
-    options?: { skipConfirm?: boolean }
-  ) => Promise<boolean>;
-  onExportManual: () => void;
-  onImportManual: () => void;
-  initialViewState?: BackupSyncInitialViewState;
+function formatDateTime(iso: string | undefined): string {
+  if (!iso) return 'Não informado';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleString('pt-BR');
 }
 
-interface PendingConfirmation {
-  title: string;
-  message: string;
-  confirmLabel: string;
-  danger?: boolean;
-  onConfirm: () => Promise<void>;
+function formatBytes(rawSize: string | undefined): string {
+  if (!rawSize) return 'Não informado';
+  const bytes = Number(rawSize);
+  if (!Number.isFinite(bytes) || bytes < 0) return rawSize;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-const STATE_LABELS: Record<BackupSyncState, string> = {
-  not_connected: 'NÃO CONECTADO',
-  drive_not_authorized: 'DRIVE NÃO AUTORIZADO',
-  not_linked: 'NÃO VINCULADO',
-  in_sync: 'SINCRONIZADO',
-  local_ahead: 'SINCRONIZAÇÃO PENDENTE',
-  remote_ahead: 'ATUALIZAÇÃO DISPONÍVEL',
-  conflict: 'CONFLITO DETECTADO',
-  syncing: 'SINCRONIZANDO',
-  offline: 'OFFLINE',
-  authorization_expired: 'AUTORIZAÇÃO EXPIRADA',
-  error: 'ERRO',
-};
-
-function formatDate(value: string | null): string {
-  if (!value) return 'Ainda não sincronizado';
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return 'Data indisponível';
-  return date.toLocaleString('pt-BR');
+function maskClientId(clientId: string): string {
+  const trimmed = clientId.trim();
+  if (!trimmed) return 'Não configurado';
+  const domainSuffix = '.apps.googleusercontent.com';
+  const core = trimmed.endsWith(domainSuffix)
+    ? trimmed.slice(0, -domainSuffix.length)
+    : trimmed;
+  if (core.length <= 12) {
+    return `${core.slice(0, 4)}…${trimmed.endsWith(domainSuffix) ? domainSuffix : ''}`;
+  }
+  return `${core.slice(0, 10)}…${core.slice(-4)}${
+    trimmed.endsWith(domainSuffix) ? domainSuffix : ''
+  }`;
 }
 
-function createEmptyPreservedFields(): PreservedBackupFields {
-  return { data: {}, envelope: {} };
-}
-
-function countData(data: BackupSyncData): number {
-  return (
-    data.customQuestions.length +
-    data.studentAttempts.length +
-    data.simuladoAttempts.length +
-    Object.keys(data.performanceMap).length +
-    Object.keys(data.reasoningOverrides).length +
-    Object.keys(data.studiesMap).length +
-    Object.keys(data.cesgranrio14StudyMap).length
+export function BackupSyncView() {
+  const [authState, setAuthState] = useState<GoogleAuthStateSnapshot>(() =>
+    getAuthStateSnapshot()
   );
-}
-
-export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
-  data,
-  baseQuestions,
-  onApplyData,
-  onExportManual,
-  onImportManual,
-  initialViewState,
-}) => {
-  const [auth, setAuth] = useState<Auth | null>(null);
-  const [user, setUser] = useState<User | null>(null);
-  const [testUserEmail, setTestUserEmail] = useState<string | null>(
-    () => initialViewState?.userEmail ?? null
+  const [linkedFile, setLinkedFile] = useState<DriveSelectedFileMetadata | null>(
+    () => readLinkedDriveFileMeta()
   );
-  const [authAvailableOverride] = useState<boolean | undefined>(
-    () => initialViewState?.authAvailable
-  );
-  const [authLoading, setAuthLoading] = useState<boolean>(
-    () => initialViewState?.authLoading ?? true
-  );
-  const [driveAuthorized, setDriveAuthorized] = useState<boolean>(
-    () => initialViewState?.driveAuthorized ?? false
-  );
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    initialViewState?.isOnline !== undefined
-      ? initialViewState.isOnline
-      : typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
-        ? navigator.onLine
-        : true
-  );
-  const [metadata, setMetadata] = useState<BackupSyncMetadata>(() =>
-    initialViewState?.metadata ?? readSyncMetadata()
-  );
-  const [preservedFields, setPreservedFields] =
-    useState<PreservedBackupFields>(createEmptyPreservedFields);
-  const [remote, setRemote] = useState<RemoteBackupSnapshot | null>(null);
-  const [localHash, setLocalHash] = useState('');
-  const [syncState, setSyncState] = useState<BackupSyncState>(() => {
-    if (initialViewState?.syncState) return initialViewState.syncState;
-    return deriveSyncStateAfterAuthChange({
-      previousState: 'not_connected',
-      isAuthenticated: Boolean(initialViewState?.userEmail),
-      driveAuthorized: Boolean(initialViewState?.driveAuthorized),
-      fileId: initialViewState?.metadata?.fileId ?? null,
-      isOnline: initialViewState?.isOnline ?? true,
-    });
-  });
-  const [message, setMessage] = useState('');
-  const [busyLabel, setBusyLabel] = useState(() => initialViewState?.busyLabel ?? '');
-  const [nextAutoSyncAt, setNextAutoSyncAt] = useState<number | null>(null);
-  const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotSummary[]>([]);
-  const [snapshotMessage, setSnapshotMessage] = useState('');
-  const [loadingSnapshots, setLoadingSnapshots] = useState(false);
-  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
-  const [pendingLink, setPendingLink] = useState<PendingLinkCandidate | null>(null);
+  const [remoteMeta, setRemoteMeta] = useState<DriveRemoteFileMetadata | null>(null);
+  const [validationResult, setValidationResult] =
+    useState<BackupValidationResult | null>(null);
 
-  const busyRef = useRef(false);
-  const syncNowRef = useRef<(automatic?: boolean) => Promise<void>>(async () => {});
-  const hasPendingChangesRef = useRef(false);
-  const metadataFileIdRef = useRef<string | null>(metadata.fileId);
-  const onlineRef = useRef<boolean>(isOnline);
+  const [busyAction, setBusyAction] = useState<
+    'auth' | 'picker' | 'read' | null
+  >(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+  const [originCopied, setOriginCopied] = useState(false);
 
-  const isAuthenticated = Boolean(user || testUserEmail);
-  const connectedEmail = user?.email || testUserEmail || null;
+  const oauthConfigured = hasGoogleOAuthConfig(GOOGLE_DRIVE_CONFIG);
+  const pickerConfigured = hasGooglePickerConfig(GOOGLE_DRIVE_CONFIG);
+  const missingConfigFields = getMissingDriveConfigFields(GOOGLE_DRIVE_CONFIG);
 
-  useEffect(() => {
-    metadataFileIdRef.current = metadata.fileId;
-  }, [metadata.fileId]);
+  const runtimeOrigin =
+    typeof window !== 'undefined' ? window.location.origin : 'Indisponível';
+  const runtimeHostname =
+    typeof window !== 'undefined' ? window.location.hostname : 'Indisponível';
+  const runtimeProtocol =
+    typeof window !== 'undefined' ? window.location.protocol : 'Indisponível';
+  const maskedClientId = maskClientId(GOOGLE_DRIVE_CONFIG.clientId);
 
-  useEffect(() => {
-    onlineRef.current = isOnline;
-  }, [isOnline]);
-
-  const refreshSafetySnapshots = useCallback(async () => {
-    setLoadingSnapshots(true);
+  const handleCopyOrigin = async () => {
+    if (!runtimeOrigin || runtimeOrigin === 'Indisponível') return;
     try {
-      setSafetySnapshots(await listSafetySnapshots());
-      setSnapshotMessage('');
-    } catch (error) {
-      setSnapshotMessage(
-        error instanceof Error ? error.message : 'Não foi possível ler os snapshots locais.'
-      );
-    } finally {
-      setLoadingSnapshots(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshSafetySnapshots();
-    window.addEventListener('backup-snapshot-saved', refreshSafetySnapshots);
-    return () => window.removeEventListener('backup-snapshot-saved', refreshSafetySnapshots);
-  }, [refreshSafetySnapshots]);
-
-  useEffect(() => {
-    const handleOnline = () => {
-      setIsOnline(true);
-      setSyncState((prev) => {
-        if (prev !== 'offline') return prev;
-        return deriveSyncStateAfterAuthChange({
-          previousState: prev,
-          isAuthenticated,
-          driveAuthorized,
-          fileId: metadata.fileId,
-          isOnline: true,
-          hasPendingChanges: hasPendingChangesRef.current,
-        });
-      });
-      setMessage((prev) =>
-        prev.includes('Sem conexão')
-          ? 'Conexão restabelecida. Clique em "Sincronizar agora" quando desejar enviar.'
-          : prev
-      );
-    };
-    const handleOffline = () => {
-      setIsOnline(false);
-      setSyncState('offline');
-      setMessage('Sem conexão. As alterações continuam salvas neste navegador.');
-    };
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, [driveAuthorized, isAuthenticated, metadata.fileId]);
-
-  const missingFirebaseConfig = useMemo(() => getFirebaseMissingConfig(), []);
-
-  useEffect(() => {
-    let active = true;
-    let unsubscribe = () => {};
-    if (!isFirebaseConfigured()) {
-      setAuthLoading(false);
-      return () => {
-        active = false;
-      };
-    }
-    void getCentralFirebaseAuth()
-      .then(async (instance) => {
-        if (!active) return;
-        setAuth(instance);
-        const stopListening = await subscribeToCentralAuth(
-          instance,
-          (nextUser) => {
-            if (!active) return;
-            setUser(nextUser);
-            if (!nextUser) {
-              setTestUserEmail(null);
-              clearDriveAccessToken();
-              setDriveAuthorized(false);
-              setPendingLink(null);
-              setPendingConfirm(null);
-              setRemote(null);
-              busyRef.current = false;
-              setBusyLabel('');
-              setSyncState('not_connected');
-            } else {
-              setTestUserEmail(null);
-              const hasValidToken = Boolean(getValidDriveAccessToken());
-              setDriveAuthorized(hasValidToken);
-              setSyncState((prev) =>
-                deriveSyncStateAfterAuthChange({
-                  previousState: prev,
-                  isAuthenticated: true,
-                  driveAuthorized: hasValidToken,
-                  fileId: metadataFileIdRef.current,
-                  isOnline: onlineRef.current,
-                  hasPendingChanges: hasPendingChangesRef.current,
-                })
-              );
-            }
-            setAuthLoading(false);
-          },
-          (error) => {
-            if (!active) return;
-            setMessage(error.message);
-            setSyncState('error');
-            setAuthLoading(false);
-          }
-        );
-        if (!active) {
-          stopListening();
-          return;
-        }
-        unsubscribe = stopListening;
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        setMessage(error instanceof Error ? error.message : 'Falha ao iniciar Firebase.');
-        setSyncState('error');
-        setAuthLoading(false);
-      });
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
-
-  useEffect(() => {
-    void readPreservedFields()
-      .then(setPreservedFields)
-      .catch((error: unknown) => {
-        setMessage(
-          error instanceof Error
-            ? error.message
-            : 'Não foi possível abrir os campos extras do backup.'
-        );
-      });
-  }, []);
-
-  useEffect(() => {
-    try {
-      writeSyncMetadata(metadata);
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Falha ao salvar o vínculo local.');
-    }
-  }, [metadata]);
-
-  const hasPendingChanges = useMemo(() => {
-    if (!localHash) return false;
-    if (!metadata.fileId) return !isBackupDataEmpty(data, preservedFields);
-    if (!metadata.lastSyncedDataHash) return true;
-    return localHash !== metadata.lastSyncedDataHash;
-  }, [data, localHash, metadata.fileId, metadata.lastSyncedDataHash, preservedFields]);
-
-  useEffect(() => {
-    hasPendingChangesRef.current = hasPendingChanges;
-  }, [hasPendingChanges]);
-
-  useEffect(() => {
-    let active = true;
-    void hashBackupData(data, preservedFields)
-      .then((hash) => {
-        if (active) setLocalHash(hash);
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          setSyncState('error');
-          setMessage(error instanceof Error ? error.message : 'Falha ao calcular o hash local.');
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [data, preservedFields]);
-
-  useEffect(() => {
-    if (!localHash || !metadata.fileId || !metadata.lastSyncedDataHash) return;
-    if (localHash !== metadata.lastSyncedDataHash && syncState === 'in_sync') {
-      setSyncState('local_ahead');
-      setMessage('Há alterações locais que ainda não foram enviadas.');
-    } else if (
-      localHash === metadata.lastSyncedDataHash &&
-      syncState === 'local_ahead' &&
-      (!remote || remote.dataHash === localHash)
-    ) {
-      setSyncState('in_sync');
-      setMessage('O estado local voltou a coincidir com o último backup sincronizado.');
-    }
-  }, [localHash, metadata.fileId, metadata.lastSyncedDataHash, remote, syncState]);
-
-  const loadRemoteForCurrentFile = useCallback(
-    async (token: string, fileId: string, metadataForFile: BackupSyncMetadata) => {
-      const snapshot = await readRemoteSnapshot(fileId, token, baseQuestions, data);
-      setRemote(snapshot);
-      const currentHash = await hashBackupData(data, preservedFields);
-      const classification = classifyBackupState(
-        currentHash,
-        snapshot.dataHash,
-        isBackupDataEmpty(data, preservedFields),
-        isBackupDataEmpty(snapshot.parsed.data, snapshot.parsed.preservedFields),
-        metadataForFile
-      );
-      const state: SyncClassification = snapshot.parsed.isLegacy
-        ? 'local_ahead'
-        : classification;
-      setSyncState(state);
-      if (state === 'in_sync') {
-        const updated = buildUpdatedMetadata(metadataForFile, snapshot, currentHash);
-        setMetadata(updated);
-        setMessage('O estado local e o Google Drive estão sincronizados.');
-      } else if (state === 'local_ahead') {
-        setMessage(
-          snapshot.parsed.isLegacy
-            ? 'Este arquivo usa o formato anterior. Sincronizar vai atualizá-lo mantendo os dados locais.'
-            : 'Há alterações locais pendentes de envio.'
-        );
-      } else if (state === 'remote_ahead') {
-        setMessage('O Google Drive tem dados mais recentes. Escolha como aplicar.');
-      } else {
-        setMessage('Os dois lados mudaram desde a última sincronização. Nenhum dado foi enviado.');
-      }
-      return snapshot;
-    },
-    [baseQuestions, data, preservedFields]
-  );
-
-  const syncNow = useCallback(
-    async (automatic = false): Promise<void> => {
-      if (automatic && !AUTOSAVE_ENABLED) return;
-      if (busyRef.current) return;
-      busyRef.current = true;
-      setBusyLabel(automatic ? 'Autosave em andamento…' : 'Sincronizando com o Google Drive…');
-      setSyncState('syncing');
+      await navigator.clipboard.writeText(runtimeOrigin);
+      setOriginCopied(true);
+    } catch {
       try {
-        const outcome = await executeSyncCycle({
-          data,
-          preservedFields,
-          baseQuestions,
-          automatic,
-          deps: {
-            getToken: getValidDriveAccessToken,
-            isOnline: () =>
-              typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
-                ? navigator.onLine
-                : true,
-            readMetadata: readSyncMetadata,
-            writeMetadata: writeSyncMetadata,
-            saveSnapshot: saveSafetySnapshot,
-            autosaveEnabled: AUTOSAVE_ENABLED,
-          },
+        const el = document.createElement('textarea');
+        el.value = runtimeOrigin;
+        el.setAttribute('readonly', '');
+        el.style.position = 'absolute';
+        el.style.left = '-9999px';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+        setOriginCopied(true);
+      } catch {
+        setFeedback({
+          type: 'error',
+          message: 'Não foi possível copiar automaticamente. Selecione e copie a origem manualmente.',
         });
-        setDriveAuthorized(outcome.driveAuthorized);
-        setSyncState(outcome.syncState);
-        setMessage(outcome.message);
-        setMetadata(outcome.metadata);
-        if (outcome.remote) {
-          setRemote(outcome.remote);
-        }
-        if (
-          AUTOSAVE_ENABLED &&
-          outcome.syncState === 'in_sync' &&
-          outcome.driveAuthorized &&
-          outcome.metadata.fileId
-        ) {
-          setNextAutoSyncAt(Date.now() + AUTOSAVE_INTERVAL_MS);
-        }
-      } finally {
-        busyRef.current = false;
-        setBusyLabel('');
       }
-    },
-    [baseQuestions, data, preservedFields]
-  );
-
-  useEffect(() => {
-    syncNowRef.current = syncNow;
-  }, [syncNow]);
-
-  useEffect(() => {
-    if (!AUTOSAVE_ENABLED || !driveAuthorized || !metadata.fileId) {
-      setNextAutoSyncAt(null);
-      return;
     }
-    const tick = () => {
-      const expiry = getDriveTokenExpiry();
-      if (!expiry) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-        setMessage('A autorização expirou. Reautorize para continuar o autosave.');
-        setNextAutoSyncAt(null);
-        return;
-      }
-      setNextAutoSyncAt(Date.now() + AUTOSAVE_INTERVAL_MS);
-      void syncNowRef.current(true);
-    };
-    setNextAutoSyncAt(Date.now() + AUTOSAVE_INTERVAL_MS);
-    const interval = window.setInterval(tick, AUTOSAVE_INTERVAL_MS);
+    window.setTimeout(() => setOriginCopied(false), 2500);
+  };
+
+  // Atualiza contagem regressiva e detecta expiração do token em memória.
+  useEffect(() => {
+    if (!authState.connected) return;
+    const interval = window.setInterval(() => {
+      setAuthState(getAuthStateSnapshot());
+    }, 1000);
     return () => window.clearInterval(interval);
-  }, [driveAuthorized, metadata.fileId]);
+  }, [authState.connected]);
 
-  useEffect(() => {
-    if (!AUTOSAVE_ENABLED) return;
-    const attemptPendingSync = () => {
-      if (!hasPendingChangesRef.current) return;
-      if (document.visibilityState === 'hidden') {
-        void syncNowRef.current(true);
-      }
-    };
-    const handlePageHide = () => {
-      if (hasPendingChangesRef.current) {
-        void syncNowRef.current(true);
-      }
-    };
-    document.addEventListener('visibilitychange', attemptPendingSync);
-    window.addEventListener('pagehide', handlePageHide);
-    return () => {
-      document.removeEventListener('visibilitychange', attemptPendingSync);
-      window.removeEventListener('pagehide', handlePageHide);
-    };
-  }, []);
-
-  const handleSignIn = async () => {
-    if (!auth || busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel('Conectando a conta Google…');
+  const handleConnectGoogle = async () => {
+    setBusyAction('auth');
+    setFeedback(null);
     try {
-      await signInWithGoogle(auth);
-      setSyncState((prev) =>
-        deriveSyncStateAfterAuthChange({
-          previousState: prev === 'error' ? 'not_connected' : prev,
-          isAuthenticated: true,
-          driveAuthorized: Boolean(getValidDriveAccessToken()),
-          fileId: metadata.fileId,
-          isOnline,
-          hasPendingChanges: hasPendingChangesRef.current,
-        })
-      );
-      setMessage('Conta Google conectada. Clique em "Autorizar Google Drive" para liberar o acesso ao Drive.');
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Falha no login Google.');
-    } finally {
-      busyRef.current = false;
-      setBusyLabel('');
-    }
-  };
-
-  const handleDriveAuthorization = async () => {
-    if (!isAuthenticated || !hasGoogleDriveOAuthConfig() || busyRef.current) return;
-    busyRef.current = true;
-    setBusyLabel('Aguardando autorização do Drive…');
-    let obtainedToken = false;
-    try {
-      const token = await requestDriveAccessToken(connectedEmail || undefined);
-      obtainedToken = Boolean(token);
-      setDriveAuthorized(obtainedToken);
-      setSyncState(metadata.fileId ? 'syncing' : 'not_linked');
-      setMessage('Acesso drive.file autorizado apenas nesta sessão do navegador.');
-      if (metadata.fileId) {
-        await loadRemoteForCurrentFile(token, metadata.fileId, metadata);
-      }
-    } catch (error) {
-      if (!obtainedToken) {
-        setDriveAuthorized(false);
-        setSyncState('drive_not_authorized');
-      } else if (error instanceof DriveApiError && error.status === 401) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-      } else {
-        setSyncState('error');
-      }
-      setMessage(error instanceof Error ? error.message : 'Autorização não concluída.');
-    } finally {
-      busyRef.current = false;
-      setBusyLabel('');
-    }
-  };
-
-  const handleSelectFile = async () => {
-    if (busyRef.current) return;
-    const token = getValidDriveAccessToken();
-    if (!token) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
-      setMessage('Autorize o Drive antes de vincular o arquivo oficial.');
-      return;
-    }
-    busyRef.current = true;
-    setBusyLabel('Abrindo o Google Picker…');
-    try {
-      const selected = await pickOfficialBackupFile(token);
-      if (!selected) {
-        setMessage('Seleção cancelada; nenhum vínculo foi alterado.');
-        return;
-      }
-      if (selected.name !== OFFICIAL_BACKUP_FILENAME) {
-        throw new Error('Selecione o arquivo ' + OFFICIAL_BACKUP_FILENAME + '.');
-      }
-      setBusyLabel('Lendo e validando o arquivo selecionado…');
-      const candidate = await preparePendingFileLink({
-        fileId: selected.id,
-        token,
-        data,
-        preservedFields,
-        baseQuestions,
-        metadata,
-      });
-      setPendingLink(candidate);
-      setMessage(
-        'Arquivo oficial localizado (' +
-          selected.id +
-          '). Confirme a vinculação e escolha como proceder; nenhum File ID foi gravado ainda.'
-      );
-    } catch (error) {
-      if (error instanceof DriveApiError && error.status === 401) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-      } else {
-        setSyncState('error');
-      }
-      setMessage(error instanceof Error ? error.message : 'Falha ao ler o arquivo selecionado.');
-    } finally {
-      busyRef.current = false;
-      setBusyLabel('');
-    }
-  };
-
-  const handleCreateOfficialFile = () => {
-    const token = getValidDriveAccessToken();
-    if (!token) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
-      setMessage('Autorize o Drive antes de criar o arquivo oficial.');
-      return;
-    }
-    if (metadata.fileId) {
-      setMessage(
-        'Já há um arquivo vinculado. Use "Vincular arquivo oficial" pelo Picker se precisar trocar o vínculo.'
-      );
-      return;
-    }
-    setPendingConfirm({
-      title: 'Criar ou localizar arquivo oficial único',
-      message:
-        'Será verificado se já existe ' +
-        OFFICIAL_BACKUP_FILENAME +
-        ' no seu Google Drive. Se existir, a criação será interrompida e você escolherá se deseja vincular sem duplicar; caso contrário, será criado um único arquivo oficial com os dados atuais.',
-      confirmLabel: 'Continuar',
-      onConfirm: async () => {
-        if (busyRef.current) return;
-        busyRef.current = true;
-        setBusyLabel('Verificando/criando arquivo oficial…');
-        setSyncState('syncing');
-        try {
-          const result = await createOrLinkOfficialBackupFile({
-            token,
-            data,
-            preservedFields,
-            baseQuestions,
-            metadata,
-            writeMetadata: writeSyncMetadata,
-          });
-          if (result.requiresLinkConfirmation && result.pendingLink) {
-            setPendingLink(result.pendingLink);
-            setSyncState(metadata.fileId ? result.syncState : 'not_linked');
-            setMessage(result.message);
-            return;
-          }
-          setMetadata(result.metadata);
-          setRemote(result.remote);
-          setSyncState(result.syncState);
-          setMessage(result.message);
-        } catch (error) {
-          if (error instanceof DriveApiError && error.status === 401) {
-            setDriveAuthorized(false);
-            setSyncState('authorization_expired');
-          } else {
-            setSyncState('error');
-          }
-          setMessage(
-            error instanceof Error ? error.message : 'Falha ao criar o arquivo oficial.'
-          );
-        } finally {
-          busyRef.current = false;
-          setBusyLabel('');
-        }
-      },
-    });
-  };
-
-  const handleCancelPendingLink = () => {
-    setPendingLink(null);
-    setSyncState(
-      metadata.fileId ? (hasPendingChanges ? 'local_ahead' : 'in_sync') : 'not_linked'
-    );
-    setMessage('Vinculação cancelada; nenhum File ID foi gravado e os dados locais permanecem intactos.');
-  };
-
-  const handleResolvePendingLink = async (decision: PendingLinkDecision) => {
-    if (!pendingLink || busyRef.current) return;
-    const token = getValidDriveAccessToken();
-    if (!token) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
-      setMessage('Autorize o Google Drive novamente para confirmar a vinculação.');
-      return;
-    }
-    busyRef.current = true;
-    setBusyLabel('Aplicando decisão de vinculação…');
-    try {
-      const outcome = await confirmPendingFileLink({
-        candidate: pendingLink,
-        decision,
-        token,
-        data,
-        preservedFields,
-        baseQuestions,
-        metadata,
-        applyRemoteData: async (nextData, nextFields, reason, remoteDoc) =>
-          onApplyData(nextData, nextFields, reason, remoteDoc, { skipConfirm: true }),
-        saveSnapshot: saveSafetySnapshot,
-        writeMetadata: writeSyncMetadata,
-      });
-      if (outcome.applied) {
-        setPendingLink(null);
-        setMetadata(outcome.metadata);
-        setRemote(outcome.remote);
-      }
-      setSyncState(outcome.syncState);
-      setMessage(outcome.message);
-    } catch (error) {
-      if (error instanceof DriveApiError && error.status === 401) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-      } else {
-        setSyncState('error');
-      }
-      setMessage(
-        error instanceof Error ? error.message : 'Falha ao confirmar a vinculação do arquivo.'
-      );
-    } finally {
-      busyRef.current = false;
-      setBusyLabel('');
-    }
-  };
-
-  const applyRemoteSnapshotWithSafety = useCallback(
-    async (targetRemote: RemoteBackupSnapshot) => {
-      const applied = await onApplyData(
-        targetRemote.parsed.data,
-        targetRemote.parsed.preservedFields,
-        'restauração do Google Drive',
-        targetRemote.document.content,
-        { skipConfirm: true }
-      );
-      if (!applied) {
-        setMessage('Restauração cancelada; os dados locais foram mantidos.');
-        return;
-      }
-      await savePreservedFields(targetRemote.parsed.preservedFields);
-      const updated = buildUpdatedMetadata(metadata, targetRemote, targetRemote.dataHash);
-      setMetadata(updated);
-      setSyncState('in_sync');
-      setMessage('Backup do Google Drive restaurado com snapshot local prévio e verificação SHA-256.');
-    },
-    [metadata, onApplyData]
-  );
-
-  const handleRestoreFromDrive = async () => {
-    if (busyRef.current) return;
-    const token = getValidDriveAccessToken();
-    if (!token) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
-      setMessage('Autorize o Google Drive antes de restaurar o backup.');
-      return;
-    }
-    if (!metadata.fileId) {
-      setSyncState('not_linked');
-      setMessage('Vincule o arquivo oficial antes de restaurar.');
-      return;
-    }
-    busyRef.current = true;
-    setBusyLabel('Lendo e validando o backup do Google Drive…');
-    try {
-      const latestRemote = await readRemoteSnapshot(
-        metadata.fileId,
-        token,
-        baseQuestions,
-        data
-      );
-      setRemote(latestRemote);
-      const remoteEmpty = isBackupDataEmpty(
-        latestRemote.parsed.data,
-        latestRemote.parsed.preservedFields
-      );
-      const localEmpty = isBackupDataEmpty(data, preservedFields);
-      if (remoteEmpty && !localEmpty) {
-        setPendingConfirm({
-          title: 'Atenção: backup do Drive está vazio',
+      await requestGoogleDriveAuthorization({ prompt: 'select_account' });
+      const snapshot = getAuthStateSnapshot();
+      setAuthState(snapshot);
+      if (snapshot.connected) {
+        setFeedback({
+          type: 'success',
           message:
-            'O arquivo no Google Drive possui 0 registros, enquanto este computador possui ' +
-            countData(data) +
-            ' registro(s). Restaurar um backup vazio substituirá os dados atuais (um snapshot local será salvo antes). Deseja realmente aplicar?',
-          confirmLabel: 'Aplicar mesmo assim',
-          danger: true,
-          onConfirm: async () => {
-            await applyRemoteSnapshotWithSafety(latestRemote);
-          },
+            'Autorização Google Drive concedida com sucesso. Token mantido apenas em memória.',
         });
-        return;
       }
-      if (!localEmpty) {
-        setPendingConfirm({
-          title: 'Restaurar backup do Google Drive',
-          message:
-            'O arquivo oficial possui ' +
-            countData(latestRemote.parsed.data) +
-            ' registro(s) (revisão ' +
-            latestRemote.parsed.envelope.revision +
-            '). Antes de restaurar, um snapshot local completo será salvo no IndexedDB. Deseja continuar?',
-          confirmLabel: 'Restaurar backup',
-          onConfirm: async () => {
-            await applyRemoteSnapshotWithSafety(latestRemote);
-          },
-        });
-        return;
-      }
-      await applyRemoteSnapshotWithSafety(latestRemote);
-    } catch (error) {
-      if (error instanceof DriveApiError && error.status === 401) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-      } else {
-        setSyncState('error');
-      }
-      setMessage(
-        error instanceof Error ? error.message : 'Falha ao ler/restaurar backup do Drive.'
-      );
+    } catch (err) {
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível concluir a autorização com o Google.',
+      });
     } finally {
-      busyRef.current = false;
-      setBusyLabel('');
+      setBusyAction(null);
     }
   };
 
-  const handleUseRemote = () => {
-    if (!remote) return;
-    const remoteEmpty = isBackupDataEmpty(remote.parsed.data, remote.parsed.preservedFields);
-    const localEmpty = isBackupDataEmpty(data, preservedFields);
-    setPendingConfirm({
-      title: remoteEmpty && !localEmpty ? 'Atenção: backup do Drive está vazio' : 'Utilizar dados do Google Drive',
-      message:
-        remoteEmpty && !localEmpty
-          ? 'O backup remoto está vazio e este computador possui ' +
-            countData(data) +
-            ' registro(s). Um snapshot local será salvo antes. Confirmar substituição?'
-          : 'Os dados do Google Drive (' +
-            countData(remote.parsed.data) +
-            ' registro(s), revisão ' +
-            remote.parsed.envelope.revision +
-            ') serão aplicados após salvar um snapshot local. Confirmar?',
-      confirmLabel: 'Aplicar dados do Drive',
-      danger: remoteEmpty && !localEmpty,
-      onConfirm: async () => {
-        if (busyRef.current) return;
-        busyRef.current = true;
-        setBusyLabel('Criando snapshot e aplicando dados do Drive…');
-        try {
-          await applyRemoteSnapshotWithSafety(remote);
-        } catch (error) {
-          setSyncState('error');
-          setMessage(error instanceof Error ? error.message : 'Falha ao restaurar do Drive.');
-        } finally {
-          busyRef.current = false;
-          setBusyLabel('');
-        }
-      },
-    });
-  };
-
-  const handleKeepLocal = () => {
-    if (!remote) return;
-    const token = getValidDriveAccessToken();
-    if (!token) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
-      return;
-    }
-    setPendingConfirm({
-      title: 'Manter dados deste computador',
-      message:
-        'Os dados locais (' +
-        countData(data) +
-        ' registro(s)) vão substituir a versão atual do arquivo oficial no Google Drive. Um snapshot local e uma cópia da versão do Drive serão salvos antes do envio.',
-      confirmLabel: 'Enviar dados locais',
-      onConfirm: async () => {
-        if (busyRef.current) return;
-        busyRef.current = true;
-        setBusyLabel('Salvando snapshot e enviando…');
-        setSyncState('syncing');
-        try {
-          const fieldsMerge = mergePreservedFields(
-            preservedFields,
-            remote.parsed.preservedFields
-          );
-          if (fieldsMerge.conflicts.length > 0) {
-            setSyncState('conflict');
-            setMessage('Campos desconhecidos divergentes impedem a substituição segura.');
-            return;
-          }
-          const result = await writeBackupToDriveWithGuard({
-            token,
-            baseSnapshot: remote,
-            localData: data,
-            localFields: preservedFields,
-            dataToWrite: data,
-            fieldsToWrite: fieldsMerge.fields,
-            baseQuestions,
-            metadata,
-            reason: 'substituição confirmada pelo usuário',
-            deps: {
-              saveSnapshot: saveSafetySnapshot,
-              writeMetadata: writeSyncMetadata,
-            },
-          });
-          setRemote(result.remote);
-          setMetadata(result.metadata);
-          setSyncState(result.syncState);
-          setMessage(result.message);
-        } catch (error) {
-          if (error instanceof DriveApiError && error.status === 401) {
-            setDriveAuthorized(false);
-            setSyncState('authorization_expired');
-          } else {
-            setSyncState('error');
-          }
-          setMessage(error instanceof Error ? error.message : 'Falha ao manter os dados locais.');
-        } finally {
-          busyRef.current = false;
-          setBusyLabel('');
-        }
-      },
-    });
-  };
-
-  const handleSafeMerge = async () => {
-    if (!remote || busyRef.current) return;
-    const prepared = prepareSafeMerge(data, preservedFields, remote);
-    if (prepared.conflicts.length > 0) {
-      setMessage(
-        'Mesclagem segura interrompida: ' +
-          prepared.conflicts.length +
-          ' registro(s) têm versões divergentes. Escolha explicitamente manter os dados locais ou usar os do Drive.'
-      );
-      setSyncState('conflict');
-      return;
-    }
-    const token = getValidDriveAccessToken();
-    if (!token) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
-      return;
-    }
-    busyRef.current = true;
-    setBusyLabel('Mesclando os registros sem duplicação…');
+  const handleDisconnectGoogle = async () => {
+    setBusyAction('auth');
     try {
-      const applied = await onApplyData(
-        prepared.mergedData,
-        prepared.mergedFields,
-        'mesclagem segura de backup',
-        remote.document.content,
-        { skipConfirm: true }
-      );
-      if (!applied) {
-        setMessage('Mesclagem cancelada; os dados locais foram mantidos.');
-        return;
+      await disconnectGoogleDrive(true);
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'info',
+        message:
+          'Sessão Google desconectada da memória. Seus dados locais permanecem intactos.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSelectBackupFile = async () => {
+    const token = getActiveAccessToken();
+    if (!token) {
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'error',
+        message:
+          'Autorização ausente ou expirada. Conecte sua conta Google antes de abrir o seletor.',
+      });
+      return;
+    }
+
+    setBusyAction('picker');
+    setFeedback(null);
+    try {
+      const selected = await openOfficialBackupPicker({ accessToken: token });
+      saveLinkedDriveFileMeta(selected);
+      setLinkedFile(selected);
+      setRemoteMeta(null);
+      setValidationResult(null);
+      setFeedback({
+        type: 'success',
+        message: `Arquivo oficial "${selected.fileName}" selecionado (File ID capturado). Nenhuma alteração foi feita no arquivo.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Erro ao selecionar arquivo no Google Picker.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearLinkedFile = () => {
+    clearLinkedDriveFileMeta();
+    setLinkedFile(null);
+    setRemoteMeta(null);
+    setValidationResult(null);
+    setFeedback({
+      type: 'info',
+      message:
+        'Vínculo local do File ID removido. O arquivo no Google Drive não foi alterado.',
+    });
+  };
+
+  const handleReadAndValidate = async () => {
+    const token = getActiveAccessToken();
+    if (!token) {
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'error',
+        message:
+          'Token de acesso ausente ou expirado. Autorize novamente o Google Drive.',
+      });
+      return;
+    }
+    if (!linkedFile?.fileId) {
+      setFeedback({
+        type: 'error',
+        message: `Selecione primeiro o arquivo oficial "${OFFICIAL_BACKUP_FILENAME}" pelo Google Picker.`,
+      });
+      return;
+    }
+
+    setBusyAction('read');
+    setFeedback(null);
+    try {
+      const remote = await readOfficialBackupFromDrive(linkedFile.fileId, token);
+      const result = await validateAndSummarizeBackup({
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        parsedJson: remote.parsedJson,
+      });
+      setRemoteMeta(remote.metadata);
+      setValidationResult(result);
+      setFeedback({
+        type: 'success',
+        message:
+          result.sha256Status === 'verified'
+            ? `Arquivo "${result.fileName}" lido e validado com integridade SHA-256 verificada.`
+            : `Arquivo "${result.fileName}" lido e validado (${result.summary.totalItemsCount} registro(s) identificados).`,
+      });
+    } catch (err) {
+      if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
+        setAuthState(getAuthStateSnapshot());
       }
-      const mergedHash = await hashBackupData(prepared.mergedData, prepared.mergedFields);
-      const result = await writeBackupToDriveWithGuard({
-        token,
-        baseSnapshot: remote,
-        localData: data,
-        localFields: preservedFields,
-        dataToWrite: prepared.mergedData,
-        fieldsToWrite: prepared.mergedFields,
-        baseQuestions,
-        metadata,
-        reason: 'snapshot antes de mesclar os dois dispositivos',
-        deps: {
-          saveSnapshot: saveSafetySnapshot,
-          writeMetadata: writeSyncMetadata,
+      setValidationResult(null);
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao ler e validar o arquivo de backup no Google Drive.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const authLabel = (() => {
+    switch (authState.status) {
+      case 'unconfigured':
+        return 'Configuração pendente';
+      case 'connected':
+        return `Conectado em memória (expira em ${formatDurationSeconds(authState.remainingSeconds)})`;
+      case 'expired':
+        return 'Token expirado — nova autorização necessária';
+      case 'error':
+        return 'Erro de autorização';
+      default:
+        return 'Desconectado';
+    }
+  })();
+
+  const structureRows = validationResult
+    ? [
+        {
+          key: 'customQuestions',
+          label: 'Provas e questões personalizadas',
+          storageKey: 'exam_intel_custom_questions_v1',
+          count: validationResult.summary.customQuestionsCount,
         },
-      });
-      setLocalHash(mergedHash);
-      setRemote(result.remote);
-      setMetadata(result.metadata);
-      setSyncState(result.syncState);
-      setMessage(result.message);
-    } catch (error) {
-      if (error instanceof DriveApiError && error.status === 401) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-      } else {
-        setSyncState('error');
-      }
-      setMessage(error instanceof Error ? error.message : 'Falha ao mesclar os backups.');
-    } finally {
-      busyRef.current = false;
-      setBusyLabel('');
-    }
-  };
-
-  const handleDisconnect = async () => {
-    clearDriveAccessToken();
-    setDriveAuthorized(false);
-    setPendingLink(null);
-    setPendingConfirm(null);
-    setRemote(null);
-    busyRef.current = false;
-    setBusyLabel('');
-    if (auth) {
-      try {
-        await disconnectFirebaseUser(auth);
-      } catch (error) {
-        setMessage(error instanceof Error ? error.message : 'Falha ao desconectar.');
-      }
-    }
-    setUser(null);
-    setTestUserEmail(null);
-    setSyncState('not_connected');
-    setMessage('Conta Google desconectada. Os dados locais e o vínculo do arquivo foram mantidos.');
-  };
-
-  const handleRestoreSafetySnapshot = async (id: string) => {
-    try {
-      const snapshot = await readSafetySnapshot(id);
-      const applied = await onApplyData(
-        snapshot.snapshot.localData,
-        snapshot.snapshot.preservedFields || (await readPreservedFields()),
-        'restauração de snapshot local',
-        snapshot.snapshot.remoteDocument
-      );
-      if (!applied) {
-        setSnapshotMessage('Restauração cancelada; os dados atuais foram mantidos.');
-        return;
-      }
-      setSyncState(metadata.fileId ? 'local_ahead' : 'not_linked');
-      setSnapshotMessage(
-        'Snapshot restaurado após validação SHA-256. Confira e sincronize quando estiver pronto.'
-      );
-    } catch (error) {
-      setSnapshotMessage(error instanceof Error ? error.message : 'Falha ao restaurar snapshot.');
-    }
-  };
-
-  const handleDownloadSnapshotRemote = async (id: string) => {
-    try {
-      const snapshot = await readSafetySnapshot(id);
-      if (typeof snapshot.snapshot.remoteDocument !== 'string') {
-        setSnapshotMessage('Este snapshot não contém uma cópia anterior do arquivo no Drive.');
-        return;
-      }
-      const blob = new Blob([snapshot.snapshot.remoteDocument], {
-        type: 'application/json;charset=utf-8',
-      });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `central-provas-drive-snapshot-${snapshot.createdAt.slice(0, 10)}.json`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setSnapshotMessage('Cópia anterior do arquivo do Drive exportada.');
-    } catch (error) {
-      setSnapshotMessage(error instanceof Error ? error.message : 'Falha ao exportar snapshot.');
-    }
-  };
-
-  const statusTone =
-    syncState === 'in_sync'
-      ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-      : syncState === 'conflict' || syncState === 'error'
-        ? 'text-rose-700 bg-rose-50 border-rose-200'
-        : syncState === 'syncing'
-          ? 'text-blue-700 bg-blue-50 border-blue-200'
-          : 'text-amber-800 bg-amber-50 border-amber-200';
-
-  const nextSyncLabel = !AUTOSAVE_ENABLED
-    ? 'Desativado temporariamente (homologação — apenas sincronização manual)'
-    : nextAutoSyncAt
-      ? new Date(nextAutoSyncAt).toLocaleTimeString('pt-BR', {
-          hour: '2-digit',
-          minute: '2-digit',
-        })
-      : 'Aguardando autorização e vínculo do arquivo';
-
-  const uiControls = useMemo(
-    () =>
-      deriveBackupUiControls({
-        firebaseConfigured: isFirebaseConfigured(),
-        authLoading,
-        authAvailable: authAvailableOverride ?? Boolean(auth),
-        isAuthenticated,
-        userEmail: connectedEmail,
-        driveAuthorized,
-        hasDriveOAuthConfig: hasGoogleDriveOAuthConfig(),
-        hasPickerConfig: hasGoogleDrivePickerConfig(),
-        fileId: metadata.fileId,
-        isOnline,
-        busyLabel,
-        hasPendingLink: Boolean(pendingLink) || Boolean(initialViewState?.hasPendingLink),
-        autosaveEnabled: AUTOSAVE_ENABLED,
-      }),
-    [
-      auth,
-      authAvailableOverride,
-      authLoading,
-      busyLabel,
-      connectedEmail,
-      driveAuthorized,
-      initialViewState?.hasPendingLink,
-      isAuthenticated,
-      isOnline,
-      metadata.fileId,
-      pendingLink,
-    ]
-  );
-
-  const connectionLabel = !isOnline
-    ? 'Offline (sem internet)'
-    : isAuthenticated && driveAuthorized
-      ? 'Conectado (Firebase + Google Drive)'
-      : isAuthenticated
-        ? 'Conectado ao Google (Drive aguardando autorização)'
-        : 'Desconectado';
-
-  const pendingChangesLabel = !metadata.fileId
-    ? isBackupDataEmpty(data, preservedFields)
-      ? 'Nenhum registro local pendente'
-      : countData(data) + ' registro(s) locais aguardando vínculo do arquivo oficial'
-    : hasPendingChanges
-      ? 'Sim — alterações locais aguardando envio (' + countData(data) + ' registro(s))'
-      : 'Não — dados locais em dia com a última sincronização';
-
-  const flowSteps: Array<{ step: 1 | 2 | 3 | 4; label: string }> = [
-    { step: 1, label: 'Login Google' },
-    { step: 2, label: 'Autorizar Drive' },
-    { step: 3, label: 'Arquivo oficial' },
-    { step: 4, label: 'Sincronizar' },
-  ];
+        {
+          key: 'performanceMap',
+          label: 'Mapa de desempenho por questão',
+          storageKey: 'exam_intel_performance_v1',
+          count: validationResult.summary.performanceEntriesCount,
+        },
+        {
+          key: 'studentAttempts',
+          label: 'Histórico de tentativas individuais',
+          storageKey: 'exam_intel_student_attempts_v1',
+          count: validationResult.summary.studentAttemptsCount,
+        },
+        {
+          key: 'reasoningOverrides',
+          label: 'Classificações manuais de raciocínio',
+          storageKey: 'exam_intel_reasoning_overrides_v1',
+          count: validationResult.summary.reasoningOverridesCount,
+        },
+        {
+          key: 'studiesMap',
+          label: 'Estudos de engenharia e distratores',
+          storageKey: 'exam_intel_distractor_studies_v1',
+          count: validationResult.summary.distractorStudiesCount,
+        },
+        {
+          key: 'simuladoAttempts',
+          label: 'Tentativas e resultados de simulados',
+          storageKey: 'exam_intel_simulados_attempts_v1',
+          count: validationResult.summary.simuladoAttemptsCount,
+        },
+        {
+          key: 'cesgranrio14StudyMap',
+          label: 'Estudo da prova Transpetro',
+          storageKey: 'exam_intel_cesgranrio14_study_v1',
+          count: validationResult.summary.cesgranrio14StudyEntriesCount,
+        },
+      ]
+    : [];
 
   return (
-    <section className="space-y-5" aria-labelledby="backup-sync-title">
-      <header className="ui-card space-y-4 p-5 sm:p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-primary)]">
-              <Cloud className="h-4 w-4" />
-              Proteção de dados pessoais
-            </div>
-            <h1 id="backup-sync-title" className="ui-page-title mt-2">
-              BACKUP E SINCRONIZAÇÃO GOOGLE DRIVE
-            </h1>
-            <p className="ui-page-subtitle mt-2 max-w-3xl">
-              Sincronize provas próprias, respostas, desempenho, simulados e marcações de estudo.
-              O banco original do aplicativo fica nos arquivos da aplicação e não é duplicado no backup.
-            </p>
-          </div>
-          <div className="text-right">
-            <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              Estado atual
-            </div>
-            <div className={'rounded-xl border px-3 py-2 text-xs font-bold tracking-wide ' + statusTone}>
-              {STATE_LABELS[syncState]}
-            </div>
-          </div>
+    <div className="space-y-6">
+      {/* Cabeçalho da tela */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="ui-page-title">Backup e sincronização — Google Drive</h1>
+          <p className="ui-page-subtitle">
+            Etapa 1 (Homologação de leitura): conecta diretamente via Google Identity
+            Services, localiza o arquivo oficial existente pelo Google Picker e valida
+            sua estrutura e integridade SHA-256 sem gravar, criar ou sobrescrever dados.
+          </p>
         </div>
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-[var(--text-primary)]">{uiControls.stageTitle}</p>
-            <div className="flex flex-wrap items-center gap-1.5" aria-label="Etapas de configuração do backup">
-              {flowSteps.map(({ step, label }) => {
-                const isDone = uiControls.stageStepNumber > step;
-                const isCurrent = uiControls.stageStepNumber === step;
-                return (
-                  <span
-                    key={step}
-                    className={
-                      'rounded-md border px-2 py-0.5 text-[11px] font-medium ' +
-                      (isDone
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                        : isCurrent
-                          ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-[var(--brand-primary-ink)] font-semibold'
-                          : 'border-[var(--border-subtle)] bg-white text-[var(--text-muted)]')
-                    }
-                  >
-                    {step}. {label}
-                  </span>
-                );
-              })}
-            </div>
-          </div>
-          <p className="mt-1 text-xs text-[var(--text-secondary)]">{uiControls.stageDescription}</p>
-        </div>
-      </header>
-
-      {pendingLink && (
-        <div
-          role="alertdialog"
-          aria-labelledby="backup-pending-link-title"
-          className="ui-card space-y-3 border-2 border-amber-300 bg-amber-50/80 p-5"
-        >
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
-            <div className="space-y-1">
-              <h2 id="backup-pending-link-title" className="text-sm font-bold text-[var(--text-primary)]">
-                Confirmar vinculação com {OFFICIAL_BACKUP_FILENAME}
-              </h2>
-              <p className="text-sm text-[var(--text-secondary)]">
-                Arquivo encontrado no Google Drive (File ID:{' '}
-                <span className="break-all font-mono text-xs">{pendingLink.fileId}</span>). Nenhum
-                vínculo foi salvo neste navegador ainda e nenhum dado local ou remoto foi alterado.
-              </p>
-              <p className="text-xs text-[var(--text-muted)]">
-                Este computador: {countData(data)} registro(s) · Google Drive:{' '}
-                {countData(pendingLink.remote.parsed.data)} registro(s) · revisão{' '}
-                {pendingLink.remote.parsed.envelope.revision} · atualizado em{' '}
-                {formatDate(pendingLink.remote.parsed.envelope.updatedAt)}
-              </p>
-              {!pendingLink.canSafeMerge && pendingLink.mergeConflicts.length > 0 && (
-                <p className="text-xs font-medium text-rose-700">
-                  Há {pendingLink.mergeConflicts.length} registro(s) divergente(s); escolha restaurar do Drive, manter os dados deste computador ou apenas vincular.
-                </p>
-              )}
-            </div>
-          </div>
-          <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              className="ui-btn-secondary"
-              disabled={Boolean(busyLabel)}
-              onClick={handleCancelPendingLink}
-            >
-              Cancelar
-            </button>
-            {pendingLink.classification !== 'in_sync' && (
-              <>
-                <button
-                  type="button"
-                  className="ui-btn-secondary"
-                  disabled={Boolean(busyLabel)}
-                  onClick={() => void handleResolvePendingLink('use_remote')}
-                >
-                  Vincular e restaurar do Drive
-                </button>
-                <button
-                  type="button"
-                  className="ui-btn-secondary"
-                  disabled={Boolean(busyLabel) || !pendingLink.canSafeMerge}
-                  onClick={() => void handleResolvePendingLink('safe_merge')}
-                >
-                  Vincular e mesclar (seguro)
-                </button>
-                <button
-                  type="button"
-                  className="ui-btn-secondary"
-                  disabled={Boolean(busyLabel)}
-                  onClick={() => void handleResolvePendingLink('keep_local')}
-                >
-                  Vincular e manter dados deste PC
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="ui-btn-primary"
-              disabled={Boolean(busyLabel)}
-              onClick={() => void handleResolvePendingLink('link_only')}
-            >
-              {pendingLink.classification === 'in_sync'
-                ? 'Confirmar vínculo'
-                : 'Apenas vincular File ID'}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {pendingConfirm && (
-        <div
-          role="alertdialog"
-          aria-labelledby="backup-inline-confirm-title"
-          className={
-            'ui-card space-y-3 border-2 p-5 ' +
-            (pendingConfirm.danger
-              ? 'border-rose-300 bg-rose-50/70'
-              : 'border-amber-300 bg-amber-50/70')
-          }
-        >
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
-            <div>
-              <h2 id="backup-inline-confirm-title" className="text-sm font-bold text-[var(--text-primary)]">
-                {pendingConfirm.title}
-              </h2>
-              <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                {pendingConfirm.message}
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap justify-end gap-2">
-            <button
-              type="button"
-              className="ui-btn-secondary"
-              disabled={Boolean(busyLabel)}
-              onClick={() => setPendingConfirm(null)}
-            >
-              Cancelar
-            </button>
-            <button
-              type="button"
-              className="ui-btn-primary"
-              disabled={Boolean(busyLabel)}
-              onClick={() => {
-                const action = pendingConfirm.onConfirm;
-                setPendingConfirm(null);
-                void action();
-              }}
-            >
-              {pendingConfirm.confirmLabel}
-            </button>
-          </div>
-        </div>
-      )}
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <article className="ui-card space-y-4 p-5">
-          <h2 className="flex items-center gap-2 text-base font-semibold">
-            <ShieldCheck className="h-4 w-4 text-[var(--brand-primary)]" />
-            Conta Google e autorização
-          </h2>
-          {!isFirebaseConfigured() && (
-            <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-              <p className="font-semibold">Firebase ainda não configurado</p>
-              <p className="mt-1">
-                Preencha os campos públicos abaixo em{' '}
-                <code className="font-mono text-xs">src/services/backupSync/driveIntegrationConfig.ts</code>:
-              </p>
-              <ul className="mt-2 list-inside list-disc font-mono text-xs">
-                {missingFirebaseConfig.map((key) => <li key={key}>{key}</li>)}
-              </ul>
-            </div>
-          )}
-          <div className="space-y-1.5 text-sm text-[var(--text-secondary)]">
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Status da conexão:</span>{' '}
-              {authLoading ? 'verificando…' : connectionLabel}
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Conta conectada:</span>{' '}
-              {authLoading ? 'verificando…' : connectedEmail || 'Nenhuma conta conectada'}
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Autorização Drive:</span>{' '}
-              {driveAuthorized ? 'autorizado nesta sessão' : 'não autorizado nesta sessão'}
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Escopo mínimo:</span>{' '}
-              https://www.googleapis.com/auth/drive.file
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Token Drive:</span>{' '}
-              somente memória; não é salvo no navegador
-            </p>
-          </div>
-          {isAuthenticated ? (
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className={
-                  uiControls.stage === 'estado_2_firebase_conectado_sem_drive'
-                    ? 'ui-btn-primary'
-                    : 'ui-btn-secondary'
-                }
-                onClick={() => void handleDriveAuthorization()}
-                disabled={uiControls.controls.authorizeDrive.disabled}
-                title={uiControls.controls.authorizeDrive.reason || undefined}
-              >
-                <ShieldCheck className="h-4 w-4" />
-                Autorizar Google Drive
-              </button>
-              <button
-                type="button"
-                className="ui-btn-secondary"
-                onClick={() => void handleDisconnect()}
-                disabled={uiControls.controls.disconnect.disabled}
-                title={uiControls.controls.disconnect.reason || undefined}
-              >
-                <LogOut className="h-4 w-4" />
-                Desconectar Google
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="ui-btn-primary"
-              onClick={() => void handleSignIn()}
-              disabled={uiControls.controls.signIn.disabled}
-              title={uiControls.controls.signIn.reason || undefined}
-            >
-              <LogIn className="h-4 w-4" />
-              Conectar Google
-            </button>
-          )}
-          {uiControls.sectionHints.account && (
-            <p className="text-xs text-[var(--text-muted)]" role="note">
-              {uiControls.sectionHints.account}
-            </p>
-          )}
-        </article>
-
-        <article className="ui-card space-y-4 p-5">
-          <h2 className="flex items-center gap-2 text-base font-semibold">
-            <FileCheck2 className="h-4 w-4 text-[var(--brand-primary)]" />
-            Arquivo oficial único
-          </h2>
-          <div className="space-y-1.5 text-sm text-[var(--text-secondary)]">
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Nome do arquivo oficial:</span>{' '}
-              {OFFICIAL_BACKUP_FILENAME}
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">File ID:</span>{' '}
-              <span className="break-all font-mono text-xs">
-                {metadata.fileId || 'Ainda não vinculado'}
-              </span>
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Última sincronização:</span>{' '}
-              {formatDate(metadata.lastSyncedAt)}
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Alterações pendentes:</span>{' '}
-              {pendingChangesLabel}
-            </p>
-            <p>
-              <span className="font-medium text-[var(--text-primary)]">Próxima sincronização automática:</span>{' '}
-              {nextSyncLabel}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className={
-                uiControls.stage === 'estado_3_drive_autorizado_sem_arquivo'
-                  ? 'ui-btn-primary'
-                  : 'ui-btn-secondary'
-              }
-              onClick={() => void handleSelectFile()}
-              disabled={uiControls.controls.openPicker.disabled}
-              title={uiControls.controls.openPicker.reason || undefined}
-            >
-              <Link2 className="h-4 w-4" />
-              Vincular arquivo oficial
-            </button>
-            <button
-              type="button"
-              className="ui-btn-secondary"
-              onClick={handleCreateOfficialFile}
-              disabled={uiControls.controls.createOfficialFile.disabled}
-              title={uiControls.controls.createOfficialFile.reason || undefined}
-            >
-              <CloudUpload className="h-4 w-4" />
-              Criar arquivo oficial
-            </button>
-          </div>
-          {uiControls.sectionHints.file && (
-            <p className="text-xs text-[var(--text-muted)]" role="note">
-              {uiControls.sectionHints.file}
-            </p>
-          )}
-        </article>
       </div>
 
-      <article className="ui-card space-y-4 p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold">Estado da sincronização</h2>
-            <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              {message || 'Conecte a conta Google, autorize o acesso ao Drive e vincule ou crie o arquivo oficial.'}
-            </p>
-            {busyLabel && (
-              <p className="mt-2 flex items-center gap-2 text-sm text-blue-700">
-                <RefreshCw className="h-4 w-4 animate-spin" />
-                {busyLabel}
+      {/* Aviso de credenciais pendentes quando driveConfig.ts ainda está vazio */}
+      {missingConfigFields.length > 0 && (
+        <section
+          aria-label="Configuração pendente"
+          className="ui-card border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-4 sm:p-5"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--status-warning)]" />
+            <div className="min-w-0 space-y-2 text-sm text-[var(--text-primary)]">
+              <h2 className="font-semibold text-[var(--status-warning)]">
+                Credenciais Google ainda não preenchidas
+              </h2>
+              <p className="text-[var(--text-secondary)]">
+                Para testar a autenticação real e o seletor de arquivos no navegador,
+                preencha os três identificadores públicos em{' '}
+                <code className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-xs text-[var(--text-primary)]">
+                  src/services/driveSync/driveConfig.ts
+                </code>
+                :
               </p>
+              <ul className="list-disc space-y-1 pl-5 text-xs text-[var(--text-secondary)]">
+                {missingConfigFields.map((field) => (
+                  <li key={field} className="font-mono">
+                    {field}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Feedback de operação */}
+      {feedback && (
+        <div
+          role={feedback.type === 'error' ? 'alert' : 'status'}
+          className={`ui-card flex items-start gap-3 p-4 text-sm ${
+            feedback.type === 'error'
+              ? 'border-[var(--status-error-border)] bg-[var(--status-error-bg)] text-[var(--status-error)]'
+              : feedback.type === 'success'
+              ? 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success)]'
+              : 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info)]'
+          }`}
+        >
+          {feedback.type === 'error' ? (
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" />
+          ) : feedback.type === 'success' ? (
+            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />
+          ) : (
+            <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0" />
+          )}
+          <span className="leading-relaxed font-medium">{feedback.message}</span>
+        </div>
+      )}
+
+      {/* Grid principal: Passo 1 (Conexão) e Passo 2 (Arquivo) */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {/* Card 1: Autenticação Google */}
+        <section className="ui-card flex flex-col justify-between p-5">
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h2 className="ui-section-title">1. Conexão Google Drive</h2>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  OAuth 2.0 direto via Google Identity Services com token apenas em
+                  memória.
+                </p>
+              </div>
+              <KeyRound className="h-5 w-5 shrink-0 text-[var(--text-muted)]" />
+            </div>
+
+            <dl className="space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)]">Estado da autorização</dt>
+                <dd
+                  className={`font-semibold tabular-nums ${
+                    authState.connected
+                      ? 'text-[var(--status-success)]'
+                      : authState.status === 'expired' ||
+                        authState.status === 'unconfigured'
+                      ? 'text-[var(--status-warning)]'
+                      : 'text-[var(--text-primary)]'
+                  }`}
+                >
+                  {authLabel}
+                </dd>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)]">Escopo OAuth</dt>
+                <dd className="font-mono text-[var(--text-secondary)]">
+                  {OFFICIAL_DRIVE_SCOPE}
+                </dd>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)]">Persistência de token</dt>
+                <dd className="text-[var(--text-secondary)]">
+                  Somente em memória (não salvo em storage)
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div className="mt-5 flex flex-wrap items-center gap-2.5 border-t border-[var(--border-subtle)] pt-4">
+            <button
+              type="button"
+              onClick={() => void handleConnectGoogle()}
+              disabled={!oauthConfigured || busyAction !== null}
+              className="ui-btn-primary"
+            >
+              {busyAction === 'auth' ? (
+                <RefreshCw className="h-4 w-4 animate-spin" />
+              ) : (
+                <KeyRound className="h-4 w-4" />
+              )}
+              <span>
+                {authState.connected ? 'Renovar autorização' : 'Conectar Google'}
+              </span>
+            </button>
+
+            {authState.connected && (
+              <button
+                type="button"
+                onClick={() => void handleDisconnectGoogle()}
+                disabled={busyAction !== null}
+                className="ui-btn-secondary"
+              >
+                <LogOut className="h-4 w-4" />
+                <span>Desconectar</span>
+              </button>
             )}
           </div>
-          <div className="flex flex-wrap gap-2">
+        </section>
+
+        {/* Card 2: Seleção do arquivo existente via Google Picker */}
+        <section className="ui-card flex flex-col justify-between p-5">
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+              <div>
+                <h2 className="ui-section-title">2. Arquivo oficial no Google Drive</h2>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  Selecione exclusivamente o arquivo já existente no seu Drive, sem
+                  criar novos arquivos.
+                </p>
+              </div>
+              <FolderSearch className="h-5 w-5 shrink-0 text-[var(--text-muted)]" />
+            </div>
+
+            <dl className="space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)]">Nome oficial exigido</dt>
+                <dd className="font-mono font-semibold text-[var(--text-primary)]">
+                  {OFFICIAL_BACKUP_FILENAME}
+                </dd>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <dt className="text-[var(--text-muted)]">Arquivo selecionado</dt>
+                <dd className="font-mono text-[var(--text-secondary)]">
+                  {linkedFile ? linkedFile.fileName : 'Nenhum arquivo vinculado'}
+                </dd>
+              </div>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <dt className="text-[var(--text-muted)]">File ID</dt>
+                <dd className="max-w-full break-all font-mono text-[var(--text-secondary)]">
+                  {linkedFile ? linkedFile.fileId : '—'}
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div className="mt-5 flex flex-wrap items-center gap-2.5 border-t border-[var(--border-subtle)] pt-4">
             <button
               type="button"
+              onClick={() => void handleSelectBackupFile()}
+              disabled={
+                !authState.connected || !pickerConfigured || busyAction !== null
+              }
               className="ui-btn-primary"
-              onClick={() => void syncNow(false)}
-              disabled={uiControls.controls.syncManual.disabled}
-              title={uiControls.controls.syncManual.reason || undefined}
             >
-              <RefreshCw className="h-4 w-4" />
-              Sincronizar agora
+              {busyAction === 'picker' ? (
+                <RefreshCw className="h-4 w-4 animate-spin" />
+              ) : (
+                <FolderSearch className="h-4 w-4" />
+              )}
+              <span>Selecionar backup no Drive</span>
             </button>
-            <button
-              type="button"
-              className="ui-btn-secondary"
-              onClick={() => void handleRestoreFromDrive()}
-              disabled={uiControls.controls.restoreFromDrive.disabled}
-              title={uiControls.controls.restoreFromDrive.reason || undefined}
-            >
-              <CloudDownload className="h-4 w-4" />
-              Restaurar backup
-            </button>
-            <button
-              type="button"
-              className="ui-btn-secondary"
-              onClick={() => {
-                if (busyRef.current) return;
-                const token = getValidDriveAccessToken();
-                if (!token) {
-                  setDriveAuthorized(false);
-                  setSyncState('authorization_expired');
-                  setMessage('Autorize novamente para consultar o Drive.');
-                  return;
-                }
-                if (!metadata.fileId) {
-                  setSyncState('not_linked');
-                  return;
-                }
-                busyRef.current = true;
-                setBusyLabel('Consultando a versão remota…');
-                void loadRemoteForCurrentFile(token, metadata.fileId, metadata)
-                  .catch((error: unknown) => {
-                    if (error instanceof DriveApiError && error.status === 401) {
-                      setDriveAuthorized(false);
-                      setSyncState('authorization_expired');
-                    } else {
-                      setSyncState('error');
-                    }
-                    setMessage(error instanceof Error ? error.message : 'Falha ao consultar o Drive.');
-                  })
-                  .finally(() => {
-                    busyRef.current = false;
-                    setBusyLabel('');
-                  });
-              }}
-              disabled={uiControls.controls.checkUpdates.disabled}
-              title={uiControls.controls.checkUpdates.reason || undefined}
-            >
-              Conferir atualizações
-            </button>
+
+            {linkedFile && (
+              <button
+                type="button"
+                onClick={handleClearLinkedFile}
+                disabled={busyAction !== null}
+                className="ui-btn-secondary"
+              >
+                <Unlink className="h-4 w-4" />
+                <span>Desvincular</span>
+              </button>
+            )}
           </div>
-        </div>
-        {uiControls.sectionHints.sync && (
-          <p className="text-xs text-[var(--text-muted)]" role="note">
-            {uiControls.sectionHints.sync}
-          </p>
-        )}
+        </section>
+      </div>
 
-        {(syncState === 'remote_ahead' || syncState === 'conflict') && remote && (
-          <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4">
-            <div className="flex items-start gap-2 text-sm text-amber-950">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <p>
-                Drive: {countData(remote.parsed.data)} registros · revisão {remote.parsed.envelope.revision} ·
-                {' '}atualizado em {formatDate(remote.parsed.envelope.updatedAt)}
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" className="ui-btn-secondary" onClick={() => void handleSafeMerge()} disabled={Boolean(busyLabel)}>
-                Mesclar quando for seguro
-              </button>
-              <button type="button" className="ui-btn-secondary" onClick={handleKeepLocal} disabled={Boolean(busyLabel)}>
-                Manter dados deste computador
-              </button>
-              <button type="button" className="ui-btn-secondary" onClick={handleUseRemote} disabled={Boolean(busyLabel)}>
-                Utilizar dados do Google Drive
-              </button>
-            </div>
+      {/* Card 3: Leitura e Validação + Resumo das 7 estruturas */}
+      <section className="ui-card p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+          <div>
+            <h2 className="ui-section-title">
+              3. Leitura, validação estrutural e integridade SHA-256
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              Consulta somente leitura na API v3 do Google Drive. Nesta etapa nenhum
+              dado é gravado no Drive nem restaurado no navegador.
+            </p>
           </div>
-        )}
 
-        {syncState === 'in_sync' && (
-          <p className="flex items-center gap-2 text-sm font-medium text-emerald-700">
-            <CheckCircle2 className="h-4 w-4" />
-            Hash local e remoto conferidos.
-          </p>
-        )}
-      </article>
-
-      <article className="ui-card space-y-3 p-5">
-        <h2 className="text-base font-semibold">Backup manual e segurança</h2>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className="ui-btn-secondary" onClick={onExportManual}>
-            Exportar JSON
-          </button>
-          <button type="button" className="ui-btn-secondary" onClick={onImportManual}>
-            Importar JSON
-          </button>
-        </div>
-        <p className="text-xs leading-5 text-[var(--text-muted)]">
-          {AUTOSAVE_ENABLED
-            ? 'O autosave tenta enviar a cada 20 minutos somente se houver mudanças e a autorização continuar válida. Se o token expirar ou a rede cair, os dados permanecem locais e o envio fica pendente.'
-            : 'Nesta etapa de homologação inicial, o envio automático (autosave de 20 minutos e envio ao fechar/ocultar a página) está temporariamente desativado. Utilize "Sincronizar agora" manualmente quando desejar enviar.'}{' '}
-          O login Firebase usa sessão somente em memória; após recarregar a página, conecte-se novamente.
-        </p>
-        <p className="text-xs leading-5 text-[var(--text-muted)]">
-          Para evitar perda em edições simultâneas, o app lê o arquivo antes e depois do envio, guarda snapshot
-          local e interrompe conflitos detectados. O Drive v3 não documenta um compare-and-swap atômico para
-          essa atualização de conteúdo; por isso, evite sincronizar dois dispositivos ao mesmo tempo.
-        </p>
-        <p className="text-xs leading-5 text-[var(--text-muted)]">
-          Configure separadamente Firebase, Drive API e Picker no projeto exclusivo. As chaves públicas do
-          Picker devem ter restrições de domínio e API; nenhuma chave privada entra no frontend.
-        </p>
-      </article>
-
-      <article className="ui-card space-y-3 p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 text-base font-semibold">
-            <History className="h-4 w-4 text-[var(--brand-primary)]" />
-            Snapshots locais verificados
-          </h2>
           <button
             type="button"
-            className="ui-btn-secondary"
-            onClick={() => void refreshSafetySnapshots()}
-            disabled={loadingSnapshots}
+            onClick={() => void handleReadAndValidate()}
+            disabled={
+              !authState.connected || !linkedFile?.fileId || busyAction !== null
+            }
+            className="ui-btn-primary"
           >
-            <RefreshCw className={'h-4 w-4 ' + (loadingSnapshots ? 'animate-spin' : '')} />
-            Atualizar lista
+            {busyAction === 'read' ? (
+              <RefreshCw className="h-4 w-4 animate-spin" />
+            ) : (
+              <FileCheck2 className="h-4 w-4" />
+            )}
+            <span>Ler e validar backup</span>
           </button>
         </div>
-        <p className="text-xs leading-5 text-[var(--text-muted)]">
-          Os snapshots ficam neste navegador. Cada restauração valida o hash antes de aplicar os dados.
-          Quando disponível, também é possível baixar a versão remota guardada antes do envio.
-        </p>
-        {snapshotMessage && (
-          <p role="status" className="text-sm text-[var(--text-secondary)]">{snapshotMessage}</p>
-        )}
-        {safetySnapshots.length === 0 ? (
-          <p className="text-sm text-[var(--text-muted)]">
-            {loadingSnapshots ? 'Carregando snapshots…' : 'Nenhum snapshot salvo neste navegador ainda.'}
-          </p>
+
+        {!validationResult ? (
+          <div className="py-8 text-center text-sm text-[var(--text-muted)]">
+            Conecte sua conta Google, selecione{' '}
+            <span className="font-mono text-[var(--text-secondary)]">
+              {OFFICIAL_BACKUP_FILENAME}
+            </span>{' '}
+            e clique em <strong className="text-[var(--text-primary)]">Ler e validar backup</strong>{' '}
+            para inspecionar o conteúdo e validar as sete estruturas.
+          </div>
         ) : (
-          <ul className="max-h-72 space-y-2 overflow-y-auto">
-            {safetySnapshots.map((snapshot) => (
-              <li
-                key={snapshot.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] p-3"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium">{formatDate(snapshot.createdAt)}</p>
-                  <p className="break-words text-xs text-[var(--text-muted)]">{snapshot.reason}</p>
+          <div className="mt-5 space-y-6">
+            {/* Metadados do arquivo e envelope */}
+            <div className="grid grid-cols-1 gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+              <div className="ui-surface-subtle p-3.5">
+                <div className="text-[var(--text-muted)]">Identificação</div>
+                <div className="mt-1 font-mono font-semibold text-[var(--text-primary)]">
+                  {validationResult.envelope.app} · v{validationResult.envelope.schemaVersion}
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    className="ui-btn-secondary"
-                    onClick={() => void handleRestoreSafetySnapshot(snapshot.id)}
-                  >
-                    <RotateCcw className="h-4 w-4" />
-                    Restaurar local
-                  </button>
-                  <button
-                    type="button"
-                    className="ui-btn-secondary"
-                    onClick={() => void handleDownloadSnapshotRemote(snapshot.id)}
-                  >
-                    <CloudDownload className="h-4 w-4" />
-                    Baixar cópia do Drive
-                  </button>
+                <div className="mt-0.5 text-[var(--text-muted)] tabular-nums">
+                  Revisão {validationResult.envelope.revision}
                 </div>
-              </li>
-            ))}
-          </ul>
+              </div>
+
+              <div className="ui-surface-subtle p-3.5">
+                <div className="text-[var(--text-muted)]">Integridade SHA-256</div>
+                <div
+                  className={`mt-1 font-semibold ${
+                    validationResult.sha256Status === 'verified'
+                      ? 'text-[var(--status-success)]'
+                      : 'text-[var(--status-warning)]'
+                  }`}
+                >
+                  {validationResult.sha256Status === 'verified'
+                    ? 'Hash SHA-256 verificado'
+                    : 'Hash ausente no arquivo'}
+                </div>
+                <div
+                  className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]"
+                  title={validationResult.computedSha256}
+                >
+                  {validationResult.computedSha256.slice(0, 20)}…
+                </div>
+              </div>
+
+              <div className="ui-surface-subtle p-3.5">
+                <div className="text-[var(--text-muted)]">Modificado no Drive</div>
+                <div className="mt-1 font-medium text-[var(--text-primary)] tabular-nums">
+                  {formatDateTime(remoteMeta?.modifiedTime)}
+                </div>
+                <div className="mt-0.5 text-[var(--text-muted)] tabular-nums">
+                  Tamanho: {formatBytes(remoteMeta?.size)}
+                </div>
+              </div>
+
+              <div className="ui-surface-subtle p-3.5">
+                <div className="text-[var(--text-muted)]">Total consolidado</div>
+                <div className="mt-1 font-mono text-base font-bold text-[var(--text-primary)] tabular-nums">
+                  {validationResult.summary.totalItemsCount} registro(s)
+                </div>
+                <div className="mt-0.5 text-[var(--text-muted)]">
+                  7 estruturas validadas
+                </div>
+              </div>
+            </div>
+
+            {validationResult.warnings.length > 0 && (
+              <div className="rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning)]">
+                {validationResult.warnings.join(' ')}
+              </div>
+            )}
+
+            {/* Tabela das 7 estruturas */}
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                    <th className="py-2.5 pr-4 font-semibold">Estrutura no JSON</th>
+                    <th className="py-2.5 pr-4 font-semibold">Chave correspondente</th>
+                    <th className="py-2.5 text-right font-semibold">Registros</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {structureRows.map((row) => (
+                    <tr key={row.key} className="hover:bg-[var(--bg-surface-hover)]">
+                      <td className="py-2.5 pr-4 font-medium text-[var(--text-primary)]">
+                        {row.label}
+                      </td>
+                      <td className="py-2.5 pr-4 font-mono text-[var(--text-muted)]">
+                        {row.storageKey}
+                      </td>
+                      <td className="py-2.5 text-right font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {row.count}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         )}
-      </article>
-    </section>
+      </section>
+
+      {/* Diagnóstico temporário de origem OAuth (erro 400: origin_mismatch) */}
+      <section
+        aria-label="Diagnóstico temporário de origem OAuth"
+        className="ui-card border-[var(--border-strong)] bg-[var(--bg-surface-subtle)] p-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
+          <div>
+            <h2 className="ui-section-title">
+              Diagnóstico temporário — Origem OAuth (origin_mismatch)
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+              Compare a origem real abaixo com as Origens JavaScript autorizadas do
+              OAuth Client ID no Google Cloud Console.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyOrigin()}
+            className="ui-btn-secondary shrink-0"
+          >
+            {originCopied ? (
+              <Check className="h-4 w-4 text-[var(--status-success)]" />
+            ) : (
+              <Copy className="h-4 w-4" />
+            )}
+            <span>{originCopied ? 'Origem copiada' : 'Copiar origem'}</span>
+          </button>
+        </div>
+
+        <dl className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+            <dt className="text-[var(--text-muted)]">window.location.origin</dt>
+            <dd className="mt-1 break-all font-mono font-semibold text-[var(--text-primary)]">
+              {runtimeOrigin}
+            </dd>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+            <dt className="text-[var(--text-muted)]">OAuth Client ID (parcial)</dt>
+            <dd className="mt-1 break-all font-mono font-semibold text-[var(--text-primary)]">
+              {maskedClientId}
+            </dd>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+            <dt className="text-[var(--text-muted)]">window.location.hostname</dt>
+            <dd className="mt-1 break-all font-mono text-[var(--text-secondary)]">
+              {runtimeHostname}
+            </dd>
+          </div>
+
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+            <dt className="text-[var(--text-muted)]">window.location.protocol</dt>
+            <dd className="mt-1 font-mono text-[var(--text-secondary)]">
+              {runtimeProtocol}
+            </dd>
+          </div>
+        </dl>
+      </section>
+    </div>
   );
-};
+}

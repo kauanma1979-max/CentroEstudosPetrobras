@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -47,9 +47,11 @@ import {
   buildExamSummaries,
   buildUnifiedDatabase,
   calculatePareto,
+  createBackupPayload,
   createRecordsFromNewExam,
   enrichDatabaseWithAnswerBank,
   mergeSpecificQuestionsDatabase,
+  parseAndReconcileBackup,
 } from './utils/examIntelligence';
 import {
   loadSimuladoAttemptsFromStorage,
@@ -59,22 +61,6 @@ import {
   safeReadCesgranrio14StudyMap,
   safeWriteCesgranrio14StudyMap,
 } from './utils/cesgranrio14Formulas';
-import {
-  createBackupEnvelope,
-  parseBackupDocument,
-} from './services/backupSync/schema';
-import { isBackupDataEmpty } from './services/backupSync/syncEngine';
-import {
-  readPreservedFields,
-  readSyncMetadata,
-  savePreservedFields,
-  saveSafetySnapshot,
-} from './services/backupSync/backupStore';
-import {
-  isQuotaExceededError,
-  persistUserStoresAtomically,
-} from './services/backupSync/syncController';
-import type { BackupSyncData, PreservedBackupFields } from './services/backupSync/types';
 import { OverviewParetoView } from './components/OverviewParetoView';
 import { OriginalQuestionsBankView } from './components/OriginalQuestionsBankView';
 import { SmartLocatorView } from './components/SmartLocatorView';
@@ -95,12 +81,7 @@ import { Cesgranrio14AnalysisView } from './components/Cesgranrio14AnalysisView'
 import { SimuladosView } from './components/simulados/SimuladosView';
 import { QuestionDrilldownDrawer } from './components/QuestionDrilldownDrawer';
 import { AddExamModal } from './components/AddExamModal';
-
-const BackupSyncView = React.lazy(() =>
-  import('./components/BackupSyncView').then((module) => ({
-    default: module.BackupSyncView,
-  }))
-);
+import { BackupSyncView } from './components/BackupSyncView';
 
 type NavTabId =
   | 'pareto'
@@ -178,7 +159,7 @@ const NAV_GROUPS: NavGroup[] = [
   },
   {
     id: 'dados',
-    label: 'Dados e conta',
+    label: 'Dados e nuvem',
     items: [{ id: 'backup-sync', label: 'Backup e sincronização', icon: Cloud }],
   },
 ];
@@ -194,9 +175,19 @@ const LS_REASONING_OVERRIDES = 'exam_intel_reasoning_overrides_v1';
 const LS_DISTRACTOR_STUDIES = 'exam_intel_distractor_studies_v1';
 const LS_SIDEBAR_COLLAPSED = 'exam_intel_sidebar_collapsed_v1';
 
+function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const domErr = error as { name?: string; code?: number };
+  return (
+    domErr.name === 'QuotaExceededError' ||
+    domErr.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    domErr.code === 22 ||
+    domErr.code === 1014
+  );
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>('pareto');
-  const [backupSyncMounted, setBackupSyncMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
@@ -381,10 +372,6 @@ export default function App() {
   }, [loadCsvData]);
 
   useEffect(() => {
-    if (activeTab === 'backup-sync') setBackupSyncMounted(true);
-  }, [activeTab]);
-
-  useEffect(() => {
     try {
       localStorage.setItem(LS_SIDEBAR_COLLAPSED, String(sidebarCollapsed));
     } catch {
@@ -479,27 +466,6 @@ export default function App() {
   useEffect(() => {
     safeWriteCesgranrio14StudyMap(cesgranrio14StudyMap);
   }, [cesgranrio14StudyMap]);
-
-  const backupSyncData = useMemo<BackupSyncData>(
-    () => ({
-      customQuestions,
-      performanceMap,
-      studentAttempts,
-      reasoningOverrides,
-      studiesMap,
-      simuladoAttempts,
-      cesgranrio14StudyMap,
-    }),
-    [
-      customQuestions,
-      performanceMap,
-      studentAttempts,
-      reasoningOverrides,
-      studiesMap,
-      simuladoAttempts,
-      cesgranrio14StudyMap,
-    ]
-  );
 
   const allQuestions = useMemo(
     () => [...baseQuestions, ...customQuestions],
@@ -657,53 +623,15 @@ export default function App() {
     setCustomQuestions([]);
   };
 
-  const applyBackupData = async (
-    data: BackupSyncData,
-    preservedFields: PreservedBackupFields,
-    reason: string,
-    remoteDocument?: unknown,
-    options?: { skipConfirm?: boolean }
-  ): Promise<boolean> => {
-    const currentPreservedFields = await readPreservedFields();
-    if (!options?.skipConfirm && !isBackupDataEmpty(backupSyncData, currentPreservedFields)) {
-      const approved = await requestInAppConfirmation(
-        'Confirmar restauração do backup',
-        'A operação vai aplicar dados de backup sobre os dados atuais deste navegador. Antes disso será criado um snapshot local verificado. Deseja continuar?'
-      );
-      if (!approved) return false;
-    }
-    await saveSafetySnapshot(
-      {
-        localData: backupSyncData,
-        preservedFields: currentPreservedFields,
-        remoteDocument,
-      },
-      reason
-    );
-    persistUserStoresAtomically(localStorage, data);
-    await savePreservedFields(preservedFields);
-    setCustomQuestions(data.customQuestions);
-    setPerformanceMap(data.performanceMap);
-    setStudentAttempts(data.studentAttempts);
-    setReasoningOverrides(data.reasoningOverrides);
-    setStudiesMap(data.studiesMap);
-    setSimuladoAttempts(data.simuladoAttempts);
-    setCesgranrio14StudyMap(data.cesgranrio14StudyMap);
-    return true;
-  };
-
-  const handleExportBackup = async () => {
+  const handleExportBackup = () => {
     try {
-      const [preservedFields, metadata] = await Promise.all([
-        readPreservedFields(),
-        Promise.resolve(readSyncMetadata()),
-      ]);
-      const payload = await createBackupEnvelope(
-        backupSyncData,
-        1,
-        metadata.installationId,
-        preservedFields
-      );
+      const payload = createBackupPayload({
+        customQuestions,
+        performanceMap,
+        studentAttempts,
+        reasoningOverrides,
+        studiesMap,
+      });
       const blob = new Blob([JSON.stringify(payload, null, 2)], {
         type: 'application/json;charset=utf-8',
       });
@@ -716,13 +644,11 @@ export default function App() {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       const totalItems =
-        payload.data.customQuestions.length +
-        payload.data.studentAttempts.length +
-        payload.data.simuladoAttempts.length +
-        Object.keys(payload.data.performanceMap).length +
-        Object.keys(payload.data.reasoningOverrides).length +
-        Object.keys(payload.data.studiesMap).length +
-        Object.keys(payload.data.cesgranrio14StudyMap).length;
+        payload.counts.customQuestions +
+        payload.counts.performanceEntries +
+        payload.counts.studentAttempts +
+        payload.counts.reasoningOverrides +
+        payload.counts.distractorStudies;
       setBackupStatus({
         type: 'ok',
         message: `Backup exportado (${totalItems} registro(s)).`,
@@ -742,30 +668,38 @@ export default function App() {
 
     try {
       const rawText = await file.text();
-      const restored = await parseBackupDocument(
-        rawText,
-        baseQuestions,
-        backupSyncData
-      );
-      const applied = await applyBackupData(
-        restored.data,
-        restored.preservedFields,
-        'importação manual de JSON',
-        restored.envelope
-      );
-      if (!applied) {
-        setBackupStatus({ type: 'ok', message: 'Restauração cancelada.' });
-        return;
+      const restored = parseAndReconcileBackup(rawText, baseQuestions);
+
+      const hasExistingLocalData =
+        customQuestions.length > 0 ||
+        studentAttempts.length > 0 ||
+        Object.keys(performanceMap).length > 0 ||
+        Object.keys(reasoningOverrides).length > 0 ||
+        Object.keys(studiesMap).length > 0;
+
+      if (hasExistingLocalData) {
+        const approved = await requestInAppConfirmation(
+          'Confirmar restauração do JSON',
+          'A importação vai aplicar os dados do arquivo JSON selecionado sobre os registros atuais deste navegador. Deseja continuar?'
+        );
+        if (!approved) {
+          setBackupStatus({ type: 'ok', message: 'Restauração cancelada.' });
+          return;
+        }
       }
+
+      setCustomQuestions(restored.data.customQuestions);
+      setPerformanceMap(restored.data.performanceMap);
+      setStudentAttempts(restored.data.studentAttempts);
+      setReasoningOverrides(restored.data.reasoningOverrides);
+      setStudiesMap(restored.data.studiesMap);
 
       const countRestored =
         restored.data.customQuestions.length +
         restored.data.studentAttempts.length +
-        restored.data.simuladoAttempts.length +
         Object.keys(restored.data.performanceMap).length +
         Object.keys(restored.data.reasoningOverrides).length +
-        Object.keys(restored.data.studiesMap).length +
-        Object.keys(restored.data.cesgranrio14StudyMap).length;
+        Object.keys(restored.data.studiesMap).length;
 
       setBackupStatus({
         type: 'ok',
@@ -1238,34 +1172,9 @@ export default function App() {
                   }}
                 />
               )}
+
+              {activeTab === 'backup-sync' && <BackupSyncView />}
             </div>
-          )}
-          {backupSyncMounted && (
-            <Suspense
-              fallback={
-                <div
-                  hidden={activeTab !== 'backup-sync'}
-                  className="ui-card p-5 text-sm text-[var(--text-muted)]"
-                  aria-busy="true"
-                >
-                  Carregando backup e sincronização…
-                </div>
-              }
-            >
-              <div hidden={activeTab !== 'backup-sync'}>
-                <BackupSyncView
-                  data={backupSyncData}
-                  baseQuestions={baseQuestions}
-                  onApplyData={applyBackupData}
-                  onExportManual={() => {
-                    void handleExportBackup();
-                  }}
-                  onImportManual={() => {
-                    document.getElementById('backup-json-input')?.click();
-                  }}
-                />
-              </div>
-            </Suspense>
           )}
         </main>
 

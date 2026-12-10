@@ -1,0 +1,361 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  GOOGLE_DRIVE_CONFIG,
+  OFFICIAL_BACKUP_FILENAME,
+  OFFICIAL_DRIVE_SCOPE,
+  getMissingDriveConfigFields,
+  hasCompleteDriveConfig,
+  hasGoogleOAuthConfig,
+  hasGooglePickerConfig,
+} from './driveConfig';
+import {
+  clearInMemoryAuthSession,
+  disconnectGoogleDrive,
+  getAccessTokenRemainingSeconds,
+  getActiveAccessToken,
+  getAuthStateSnapshot,
+  hasGrantedDriveScope,
+  isAccessTokenValid,
+  requestGoogleDriveAuthorization,
+  setInMemoryAuthSessionForTest,
+} from './googleAuth';
+import { validateSelectedOfficialFile } from './googlePicker';
+import {
+  DriveApiError,
+  readOfficialBackupFromDrive,
+  type FetchLike,
+} from './driveApi';
+import {
+  BackupValidationError,
+  canonicalJsonStringify,
+  computeBackupDataSha256,
+  validateAndSummarizeBackup,
+} from './backupService';
+import type { BackupDataPayload } from './types';
+
+function makeValidBackupData(): BackupDataPayload {
+  return {
+    customQuestions: [],
+    performanceMap: {
+      'ANSA 2026::96': {
+        status: 'acerto',
+        minhaResposta: 'CERTO',
+        gabarito: 'CERTO',
+        updatedAt: '2026-12-10T10:00:00.000Z',
+      },
+    },
+    studentAttempts: [
+      {
+        id: 'att-1',
+        questionId: 'ANSA 2026::96',
+        minhaResposta: 'CERTO',
+        gabarito: 'CERTO',
+        status: 'acerto',
+        confianca: 'alta',
+        dificuldade: 'media',
+        revisaoNecessaria: false,
+        answeredAt: '2026-12-10T10:00:00.000Z',
+      },
+    ],
+    reasoningOverrides: {
+      'ANSA 2026::96': 'aplicacao',
+    },
+    studiesMap: {},
+    simuladoAttempts: [],
+    cesgranrio14StudyMap: {
+      21: {
+        status: 'dominada',
+        difficult: false,
+        favorite: true,
+        note: 'Revisar NPSH.',
+        opened: true,
+        updatedAt: '2026-12-10T10:00:00.000Z',
+      },
+    },
+  };
+}
+
+const EMPTY_CONFIG = {
+  clientId: '',
+  pickerApiKey: '',
+  projectNumber: '',
+  driveScope: OFFICIAL_DRIVE_SCOPE,
+  officialFileName: OFFICIAL_BACKUP_FILENAME,
+};
+
+test('driveConfig enforces official filename, drive.file scope, and validates configured credentials', () => {
+  assert.equal(OFFICIAL_BACKUP_FILENAME, 'CENTRAL_DE_PROVAS_BACKUP.json');
+  assert.equal(OFFICIAL_DRIVE_SCOPE, 'https://www.googleapis.com/auth/drive.file');
+
+  assert.equal(hasGoogleOAuthConfig(EMPTY_CONFIG), false);
+  assert.equal(hasGooglePickerConfig(EMPTY_CONFIG), false);
+  assert.equal(hasCompleteDriveConfig(EMPTY_CONFIG), false);
+  assert.equal(getMissingDriveConfigFields(EMPTY_CONFIG).length, 3);
+
+  assert.equal(hasGoogleOAuthConfig(GOOGLE_DRIVE_CONFIG), true);
+  assert.equal(hasGooglePickerConfig(GOOGLE_DRIVE_CONFIG), true);
+  assert.equal(hasCompleteDriveConfig(GOOGLE_DRIVE_CONFIG), true);
+  assert.deepEqual(getMissingDriveConfigFields(GOOGLE_DRIVE_CONFIG), []);
+  assert.ok(
+    GOOGLE_DRIVE_CONFIG.clientId.startsWith(`${GOOGLE_DRIVE_CONFIG.projectNumber}-`)
+  );
+});
+
+test('googleAuth keeps tokens strictly in memory, checks expiration, and refuses unconfigured authorization', async () => {
+  clearInMemoryAuthSession();
+
+  assert.equal(getAuthStateSnapshot(1000, EMPTY_CONFIG).status, 'unconfigured');
+  assert.equal(getAuthStateSnapshot(1000, GOOGLE_DRIVE_CONFIG).status, 'disconnected');
+
+  await assert.rejects(
+    () => requestGoogleDriveAuthorization({ config: EMPTY_CONFIG }),
+    (err: unknown) => (err as { code?: string }).code === 'UNCONFIGURED'
+  );
+
+  const now = 1_700_000_000_000;
+  setInMemoryAuthSessionForTest({
+    accessToken: 'mem-token-abc',
+    grantedAt: now,
+    expiresAt: now + 3600_000,
+    scope: OFFICIAL_DRIVE_SCOPE,
+  });
+
+  assert.equal(getActiveAccessToken(now + 1000), 'mem-token-abc');
+  assert.equal(
+    isAccessTokenValid(
+      {
+        accessToken: 'mem-token-abc',
+        grantedAt: now,
+        expiresAt: now + 3600_000,
+        scope: OFFICIAL_DRIVE_SCOPE,
+      },
+      now + 1000
+    ),
+    true
+  );
+  assert.equal(
+    getAccessTokenRemainingSeconds(
+      {
+        accessToken: 'mem-token-abc',
+        grantedAt: now,
+        expiresAt: now + 120_000,
+        scope: OFFICIAL_DRIVE_SCOPE,
+      },
+      now
+    ),
+    120
+  );
+
+  // Within safety buffer (< 60s), token is treated as expired
+  assert.equal(getActiveAccessToken(now + 3560_000), null);
+  assert.equal(getAuthStateSnapshot(now + 3560_000, GOOGLE_DRIVE_CONFIG).status, 'expired');
+
+  assert.equal(hasGrantedDriveScope(OFFICIAL_DRIVE_SCOPE), true);
+  assert.equal(hasGrantedDriveScope('https://www.googleapis.com/auth/userinfo.email'), false);
+
+  await disconnectGoogleDrive(false);
+  assert.equal(getActiveAccessToken(now + 1000), null);
+  assert.equal(getAuthStateSnapshot(now + 1000, GOOGLE_DRIVE_CONFIG).status, 'disconnected');
+});
+
+test('googlePicker accepts exact CENTRAL_DE_PROVAS_BACKUP.json and rejects any different filename', () => {
+  const accepted = validateSelectedOfficialFile({
+    id: 'drive-file-123',
+    name: 'CENTRAL_DE_PROVAS_BACKUP.json',
+    mimeType: 'application/json',
+  });
+  assert.equal(accepted.fileId, 'drive-file-123');
+  assert.equal(accepted.fileName, 'CENTRAL_DE_PROVAS_BACKUP.json');
+
+  assert.throws(
+    () =>
+      validateSelectedOfficialFile({
+        id: 'drive-file-999',
+        name: 'outro_arquivo.json',
+      }),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_FILENAME'
+  );
+
+  assert.throws(
+    () =>
+      validateSelectedOfficialFile({
+        id: 'drive-file-999',
+        name: 'CENTRAL_DE_PROVAS_BACKUP (1).json',
+      }),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_FILENAME'
+  );
+
+  assert.throws(
+    () => validateSelectedOfficialFile(null),
+    (err: unknown) => (err as { code?: string }).code === 'INVALID_SELECTION'
+  );
+});
+
+test('driveApi reads metadata and JSON via GET only and handles auth, permission, not-found, and network failures', async () => {
+  const data = makeValidBackupData();
+  const sha256 = await computeBackupDataSha256(data);
+  const jsonText = JSON.stringify({
+    app: 'central-de-provas',
+    schemaVersion: 1,
+    revision: 3,
+    updatedAt: '2026-12-10T10:05:00.000Z',
+    installationId: 'inst-1',
+    sha256,
+    data,
+  });
+
+  const methodsUsed: string[] = [];
+  const okFetch: FetchLike = async (url, init) => {
+    methodsUsed.push(init?.method ?? 'GET');
+    if (url.includes('alt=media')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => JSON.parse(jsonText),
+        text: async () => jsonText,
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => ({
+        id: 'file-1',
+        name: 'CENTRAL_DE_PROVAS_BACKUP.json',
+        mimeType: 'application/json',
+        size: String(jsonText.length),
+        modifiedTime: '2026-12-10T10:05:00.000Z',
+        trashed: false,
+      }),
+      text: async () => '',
+    };
+  };
+
+  const res = await readOfficialBackupFromDrive('file-1', 'token-xyz', {
+    fetchImpl: okFetch,
+  });
+  assert.deepEqual(methodsUsed, ['GET', 'GET']);
+  assert.equal(res.metadata.name, 'CENTRAL_DE_PROVAS_BACKUP.json');
+
+  // 401 token expired
+  await assert.rejects(
+    () =>
+      readOfficialBackupFromDrive('file-1', 'expired-token', {
+        fetchImpl: async () => ({
+          ok: false,
+          status: 401,
+          statusText: 'Unauthorized',
+          json: async () => ({}),
+          text: async () => '',
+        }),
+      }),
+    (err: unknown) => err instanceof DriveApiError && err.code === 'AUTH_EXPIRED'
+  );
+
+  // 403 permission denied
+  await assert.rejects(
+    () =>
+      readOfficialBackupFromDrive('file-1', 'token-xyz', {
+        fetchImpl: async () => ({
+          ok: false,
+          status: 403,
+          statusText: 'Forbidden',
+          json: async () => ({}),
+          text: async () => '',
+        }),
+      }),
+    (err: unknown) => err instanceof DriveApiError && err.code === 'PERMISSION_DENIED'
+  );
+
+  // 404 not found
+  await assert.rejects(
+    () =>
+      readOfficialBackupFromDrive('missing-id', 'token-xyz', {
+        fetchImpl: async () => ({
+          ok: false,
+          status: 404,
+          statusText: 'Not Found',
+          json: async () => ({}),
+          text: async () => '',
+        }),
+      }),
+    (err: unknown) => err instanceof DriveApiError && err.code === 'NOT_FOUND'
+  );
+
+  // Network error
+  await assert.rejects(
+    () =>
+      readOfficialBackupFromDrive('file-1', 'token-xyz', {
+        fetchImpl: async () => {
+          throw new TypeError('Failed to fetch');
+        },
+      }),
+    (err: unknown) => err instanceof DriveApiError && err.code === 'NETWORK_ERROR'
+  );
+});
+
+test('backupService validates envelope, canonical SHA-256, and summarizes all 7 collections', async () => {
+  const data = makeValidBackupData();
+  // Verify canonicalization order independence
+  assert.equal(
+    canonicalJsonStringify({ b: 2, a: { z: 1, m: 3 } }),
+    canonicalJsonStringify({ a: { m: 3, z: 1 }, b: 2 })
+  );
+
+  const sha256 = await computeBackupDataSha256(data);
+  const envelope = {
+    app: 'central-de-provas',
+    schemaVersion: 1,
+    revision: 4,
+    updatedAt: '2026-12-10T10:15:00.000Z',
+    installationId: 'inst-test',
+    sha256,
+    data,
+  };
+
+  const result = await validateAndSummarizeBackup({
+    fileId: 'file-1',
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    rawJsonText: JSON.stringify(envelope),
+  });
+
+  assert.equal(result.valid, true);
+  assert.equal(result.sha256Status, 'verified');
+  assert.equal(result.summary.customQuestionsCount, 0);
+  assert.equal(result.summary.performanceEntriesCount, 1);
+  assert.equal(result.summary.studentAttemptsCount, 1);
+  assert.equal(result.summary.reasoningOverridesCount, 1);
+  assert.equal(result.summary.distractorStudiesCount, 0);
+  assert.equal(result.summary.simuladoAttemptsCount, 0);
+  assert.equal(result.summary.cesgranrio14StudyEntriesCount, 1);
+  assert.equal(result.summary.totalItemsCount, 4);
+
+  // Mismatched SHA-256 fails strictly
+  await assert.rejects(
+    () =>
+      validateAndSummarizeBackup({
+        fileId: 'file-1',
+        fileName: OFFICIAL_BACKUP_FILENAME,
+        parsedJson: { ...envelope, sha256: '0'.repeat(64) },
+      }),
+    (err: unknown) =>
+      err instanceof BackupValidationError && err.code === 'SHA256_MISMATCH'
+  );
+
+  // Missing one of the 7 required structures fails strictly
+  const incompleteData = { ...data } as Record<string, unknown>;
+  delete incompleteData.cesgranrio14StudyMap;
+  await assert.rejects(
+    () =>
+      validateAndSummarizeBackup({
+        fileId: 'file-1',
+        fileName: OFFICIAL_BACKUP_FILENAME,
+        parsedJson: { ...envelope, sha256: undefined, data: incompleteData },
+      }),
+    (err: unknown) =>
+      err instanceof BackupValidationError &&
+      err.code === 'MISSING_DATA_STRUCTURE'
+  );
+});
