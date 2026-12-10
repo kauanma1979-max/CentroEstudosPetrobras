@@ -1,6 +1,7 @@
 import type { GoogleOAuthApi, GoogleTokenResponse } from './googleBrowserTypes';
+import { GOOGLE_DRIVE_INTEGRATION_CONFIG } from './driveIntegrationConfig';
 
-const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const DRIVE_FILE_SCOPE = GOOGLE_DRIVE_INTEGRATION_CONFIG.driveScope;
 const GOOGLE_IDENTITY_SCRIPT = 'https://accounts.google.com/gsi/client';
 
 let scriptPromise: Promise<void> | null = null;
@@ -27,6 +28,7 @@ function loadGoogleIdentityScript(): Promise<void> {
     script.onload = () => resolve();
     script.onerror = () => {
       scriptPromise = null;
+      script.remove();
       reject(new Error('Não foi possível carregar a autorização Google.'));
     };
     if (!existing) document.head.appendChild(script);
@@ -35,13 +37,15 @@ function loadGoogleIdentityScript(): Promise<void> {
 }
 
 export function hasGoogleDriveOAuthConfig(): boolean {
-  return Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID);
+  return Boolean(GOOGLE_DRIVE_INTEGRATION_CONFIG.clientId.trim());
 }
 
-export async function requestDriveAccessToken(): Promise<string> {
-  const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
+export async function requestDriveAccessToken(loginHint?: string): Promise<string> {
+  const clientId = GOOGLE_DRIVE_INTEGRATION_CONFIG.clientId.trim();
   if (!clientId) {
-    throw new Error('Configure VITE_GOOGLE_CLIENT_ID antes de autorizar o Drive.');
+    throw new Error(
+      'Preencha clientId em src/services/backupSync/driveIntegrationConfig.ts antes de autorizar o Drive.'
+    );
   }
   await loadGoogleIdentityScript();
   return new Promise((resolve, reject) => {
@@ -60,7 +64,7 @@ export async function requestDriveAccessToken(): Promise<string> {
     const client = getOAuthApi().initTokenClient({
       client_id: clientId,
       scope: DRIVE_FILE_SCOPE,
-      callback: (response) => {
+      callback: (response: GoogleTokenResponse) => {
         if (response.error || !response.access_token) {
           finish(() =>
             reject(
@@ -85,12 +89,18 @@ export async function requestDriveAccessToken(): Promise<string> {
         finish(() => resolve(accessToken as string));
       },
       error_callback: (error) => {
-        finish(() =>
-          reject(new Error(error.message || 'A janela de autorização foi fechada.'))
-        );
+        const errorMessage =
+          error.type === 'popup_failed_to_open'
+            ? 'O navegador bloqueou o popup de autorização do Google Drive. Permita popups para este site e tente novamente.'
+            : error.type === 'popup_closed'
+              ? 'A janela de autorização do Google Drive foi fechada antes da conclusão.'
+              : error.message || 'A janela de autorização foi fechada.';
+        finish(() => reject(new Error(errorMessage)));
       },
     });
-    client.requestAccessToken({ prompt: 'select_account' });
+    client.requestAccessToken(
+      loginHint ? { hint: loginHint, prompt: 'select_account' } : { prompt: 'select_account' }
+    );
   });
 }
 

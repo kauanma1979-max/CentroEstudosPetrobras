@@ -60,12 +60,16 @@ async function throwDriveError(response: Response): Promise<never> {
   throw new DriveApiError(message, response.status, reason);
 }
 
+const DRIVE_FILE_FIELDS =
+  'id,name,mimeType,modifiedTime,version,headRevisionId,webViewLink,trashed';
+
 async function driveFetch(
   token: string,
   url: string,
-  init?: RequestInit
+  init?: RequestInit,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<Response> {
-  const response = await fetch(url, {
+  const response = await fetchFn(url, {
     ...init,
     headers: {
       Authorization: 'Bearer ' + token,
@@ -76,27 +80,48 @@ async function driveFetch(
   return response;
 }
 
+export async function findOfficialBackupFiles(
+  token: string,
+  fetchFn: typeof fetch = globalThis.fetch
+): Promise<DriveFileMetadata[]> {
+  const query = `name = '${OFFICIAL_BACKUP_FILENAME}' and trashed = false`;
+  const url =
+    DRIVE_API +
+    '/files?q=' +
+    encodeURIComponent(query) +
+    '&spaces=drive&pageSize=10&orderBy=modifiedTime desc&fields=' +
+    encodeURIComponent(`files(${DRIVE_FILE_FIELDS})`);
+  const response = await driveFetch(token, url, undefined, fetchFn);
+  const payload = (await response.json()) as { files?: DriveFileMetadata[] };
+  return Array.isArray(payload.files)
+    ? payload.files.filter((file) => file.name === OFFICIAL_BACKUP_FILENAME && !file.trashed)
+    : [];
+}
+
 export async function getDriveFileMetadata(
   token: string,
-  fileId: string
+  fileId: string,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<DriveFileMetadata> {
-  const fields = 'id,name,mimeType,modifiedTime,version,headRevisionId,webViewLink,trashed';
   const response = await driveFetch(
     token,
     DRIVE_API +
       '/files/' +
       encodeURIComponent(fileId) +
       '?fields=' +
-      encodeURIComponent(fields)
+      encodeURIComponent(DRIVE_FILE_FIELDS),
+    undefined,
+    fetchFn
   );
   return (await response.json()) as DriveFileMetadata;
 }
 
 export async function readDriveBackup(
   token: string,
-  fileId: string
+  fileId: string,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<DriveBackupDocument> {
-  const metadata = await getDriveFileMetadata(token, fileId);
+  const metadata = await getDriveFileMetadata(token, fileId, fetchFn);
   if (metadata.trashed) {
     throw new DriveApiError(
       'O arquivo oficial está na lixeira do Google Drive. Nenhum arquivo novo foi criado.',
@@ -111,7 +136,9 @@ export async function readDriveBackup(
   }
   const response = await driveFetch(
     token,
-    DRIVE_API + '/files/' + encodeURIComponent(fileId) + '?alt=media'
+    DRIVE_API + '/files/' + encodeURIComponent(fileId) + '?alt=media',
+    undefined,
+    fetchFn
   );
   return { metadata, content: await response.text() };
 }
@@ -127,9 +154,22 @@ function assertUploadSize(content: string): void {
 
 export async function createOfficialBackupFile(
   token: string,
-  content: string
+  content: string,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<DriveFileMetadata> {
   assertUploadSize(content);
+  const existing = await findOfficialBackupFiles(token, fetchFn);
+  if (existing.length > 0) {
+    throw new DriveApiError(
+      'Já existe um arquivo oficial ' +
+        OFFICIAL_BACKUP_FILENAME +
+        ' no Google Drive (ID: ' +
+        existing[0].id +
+        '). Vincule o arquivo existente em vez de criar duplicata.',
+      409,
+      'duplicateOfficialFile'
+    );
+  }
   const boundary = 'central_provas_' + crypto.randomUUID().replace(/-/g, '');
   const metadata = JSON.stringify({
     name: OFFICIAL_BACKUP_FILENAME,
@@ -146,12 +186,15 @@ export async function createOfficialBackupFile(
   ].join('');
   const response = await driveFetch(
     token,
-    DRIVE_UPLOAD_API + '/files?uploadType=multipart&fields=id,name,mimeType,modifiedTime,version,headRevisionId,webViewLink',
+    DRIVE_UPLOAD_API +
+      '/files?uploadType=multipart&fields=' +
+      encodeURIComponent(DRIVE_FILE_FIELDS),
     {
       method: 'POST',
       headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
       body,
-    }
+    },
+    fetchFn
   );
   return (await response.json()) as DriveFileMetadata;
 }
@@ -159,7 +202,8 @@ export async function createOfficialBackupFile(
 export async function updateOfficialBackupContent(
   token: string,
   fileId: string,
-  content: string
+  content: string,
+  fetchFn: typeof fetch = globalThis.fetch
 ): Promise<DriveFileMetadata> {
   assertUploadSize(content);
   const response = await driveFetch(
@@ -167,12 +211,14 @@ export async function updateOfficialBackupContent(
     DRIVE_UPLOAD_API +
       '/files/' +
       encodeURIComponent(fileId) +
-      '?uploadType=media&fields=id,name,mimeType,modifiedTime,version,headRevisionId,webViewLink',
+      '?uploadType=media&fields=' +
+      encodeURIComponent(DRIVE_FILE_FIELDS),
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
       body: content,
-    }
+    },
+    fetchFn
   );
   return (await response.json()) as DriveFileMetadata;
 }

@@ -1,4 +1,5 @@
 import { hasGoogleDriveOAuthConfig } from './googleIdentity';
+import { GOOGLE_DRIVE_INTEGRATION_CONFIG } from './driveIntegrationConfig';
 import type { GooglePickerApi, GooglePickerView } from './googleBrowserTypes';
 
 export interface PickedDriveFile {
@@ -14,9 +15,10 @@ function loadPicker(): Promise<GooglePickerApi> {
   if (window.google?.picker) return Promise.resolve(window.google.picker);
   if (pickerPromise) return pickerPromise;
   const pending = new Promise<GooglePickerApi>((resolve, reject) => {
-    const script =
-      document.querySelector<HTMLScriptElement>('script[src="' + PICKER_SCRIPT + '"]') ||
-      document.createElement('script');
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="' + PICKER_SCRIPT + '"]'
+    );
+    const script = existing || document.createElement('script');
     const onLoad = () => {
       if (!window.gapi) {
         reject(new Error('A biblioteca do Google Picker não foi carregada.'));
@@ -27,11 +29,21 @@ function loadPicker(): Promise<GooglePickerApi> {
           if (window.google?.picker) resolve(window.google.picker);
           else reject(new Error('O Google Picker não ficou disponível.'));
         },
+        onerror: () => {
+          reject(new Error('Falha ao inicializar o módulo do Google Picker.'));
+        },
+        timeout: 20_000,
+        ontimeout: () => {
+          reject(new Error('Tempo esgotado ao carregar o Google Picker.'));
+        },
       });
     };
     script.onload = onLoad;
-    script.onerror = () => reject(new Error('Não foi possível carregar o Google Picker.'));
-    if (!script.src) {
+    script.onerror = () => {
+      script.remove();
+      reject(new Error('Não foi possível carregar o Google Picker.'));
+    };
+    if (!existing) {
       script.src = PICKER_SCRIPT;
       script.async = true;
       document.head.appendChild(script);
@@ -47,11 +59,11 @@ function loadPicker(): Promise<GooglePickerApi> {
 }
 
 export async function pickOfficialBackupFile(token: string): Promise<PickedDriveFile | null> {
-  const apiKey = import.meta.env.VITE_GOOGLE_API_KEY;
-  const projectNumber = import.meta.env.VITE_GOOGLE_CLOUD_PROJECT_NUMBER;
+  const apiKey = GOOGLE_DRIVE_INTEGRATION_CONFIG.pickerApiKey.trim();
+  const projectNumber = GOOGLE_DRIVE_INTEGRATION_CONFIG.projectNumber.trim();
   if (!hasGoogleDriveOAuthConfig() || !apiKey || !projectNumber) {
     throw new Error(
-      'Configure VITE_GOOGLE_CLIENT_ID, VITE_GOOGLE_API_KEY e VITE_GOOGLE_CLOUD_PROJECT_NUMBER.'
+      'Preencha clientId, pickerApiKey e projectNumber em src/services/backupSync/driveIntegrationConfig.ts.'
     );
   }
   const pickerApi = await loadPicker();

@@ -7,7 +7,7 @@ export interface GoogleTokenResponse {
 }
 
 export interface GoogleTokenClient {
-  requestAccessToken: (options?: { prompt?: string }) => void;
+  requestAccessToken: (options?: { prompt?: string; hint?: string }) => void;
 }
 
 export interface GooglePickerDocument {
@@ -48,7 +48,15 @@ export interface GooglePickerApi {
 }
 
 export interface GoogleApiLoader {
-  load: (api: string, options: { callback: () => void }) => void;
+  load: (
+    api: string,
+    options: {
+      callback: () => void;
+      onerror?: () => void;
+      timeout?: number;
+      ontimeout?: () => void;
+    }
+  ) => void;
 }
 
 export interface GoogleOAuthApi {

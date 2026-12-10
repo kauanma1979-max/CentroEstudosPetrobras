@@ -17,21 +17,17 @@ import {
 import type { Auth, User } from 'firebase/auth';
 import type { QuestionRecord } from '../types/exam';
 import type {
-  BackupEnvelopeV2,
   BackupSyncData,
   BackupSyncMetadata,
   BackupSyncState,
-  ParsedBackupDocument,
   PreservedBackupFields,
 } from '../services/backupSync/types';
 import {
-  createBackupEnvelope,
   hashBackupData,
-  parseBackupDocument,
 } from '../services/backupSync/schema';
 import {
-  readPreservedFields,
   listSafetySnapshots,
+  readPreservedFields,
   readSafetySnapshot,
   readSyncMetadata,
   savePreservedFields,
@@ -40,12 +36,8 @@ import {
   writeSyncMetadata,
 } from '../services/backupSync/backupStore';
 import {
-  createOfficialBackupFile,
   DriveApiError,
   OFFICIAL_BACKUP_FILENAME,
-  readDriveBackup,
-  updateOfficialBackupContent,
-  type DriveBackupDocument,
 } from '../services/backupSync/driveApi';
 import {
   disconnectFirebaseUser,
@@ -66,19 +58,31 @@ import { pickOfficialBackupFile } from '../services/backupSync/googlePicker';
 import {
   classifyBackupState,
   isBackupDataEmpty,
-  mergeBackupData,
   mergePreservedFields,
   type SyncClassification,
 } from '../services/backupSync/syncEngine';
+import {
+  BACKUP_AUTOSAVE_ENABLED,
+  BACKUP_AUTOSAVE_INTERVAL_MS,
+  buildUpdatedMetadata,
+  confirmPendingFileLink,
+  createOrLinkOfficialBackupFile,
+  executeSyncCycle,
+  preparePendingFileLink,
+  prepareSafeMerge,
+  readRemoteSnapshot,
+  writeBackupToDriveWithGuard,
+  type PendingLinkCandidate,
+  type PendingLinkDecision,
+  type RemoteBackupSnapshot,
+} from '../services/backupSync/syncController';
 
-const AUTOSAVE_INTERVAL_MS = 20 * 60 * 1000;
-
-interface RemoteSnapshot {
-  document: DriveBackupDocument;
-  parsed: ParsedBackupDocument;
-  dataHash: string;
-  envelopeHash: string;
-}
+const AUTOSAVE_INTERVAL_MS = BACKUP_AUTOSAVE_INTERVAL_MS;
+/**
+ * Desativado temporariamente para a homologação inicial.
+ * Para reativar o autosave de 20 minutos posteriormente mediante autorização, altere BACKUP_AUTOSAVE_ENABLED para true.
+ */
+const AUTOSAVE_ENABLED = BACKUP_AUTOSAVE_ENABLED;
 
 interface BackupSyncViewProps {
   data: BackupSyncData;
@@ -87,10 +91,19 @@ interface BackupSyncViewProps {
     data: BackupSyncData,
     fields: PreservedBackupFields,
     reason: string,
-    remoteDocument?: unknown
+    remoteDocument?: unknown,
+    options?: { skipConfirm?: boolean }
   ) => Promise<boolean>;
   onExportManual: () => void;
   onImportManual: () => void;
+}
+
+interface PendingConfirmation {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void>;
 }
 
 const STATE_LABELS: Record<BackupSyncState, string> = {
@@ -140,12 +153,15 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [driveAuthorized, setDriveAuthorized] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
   const [metadata, setMetadata] = useState<BackupSyncMetadata>(() =>
     readSyncMetadata()
   );
   const [preservedFields, setPreservedFields] =
     useState<PreservedBackupFields>(createEmptyPreservedFields);
-  const [remote, setRemote] = useState<RemoteSnapshot | null>(null);
+  const [remote, setRemote] = useState<RemoteBackupSnapshot | null>(null);
   const [localHash, setLocalHash] = useState('');
   const [syncState, setSyncState] = useState<BackupSyncState>('not_connected');
   const [message, setMessage] = useState('');
@@ -154,8 +170,12 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotSummary[]>([]);
   const [snapshotMessage, setSnapshotMessage] = useState('');
   const [loadingSnapshots, setLoadingSnapshots] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
+  const [pendingLink, setPendingLink] = useState<PendingLinkCandidate | null>(null);
+
   const busyRef = useRef(false);
   const syncNowRef = useRef<(automatic?: boolean) => Promise<void>>(async () => {});
+  const hasPendingChangesRef = useRef(false);
 
   const refreshSafetySnapshots = useCallback(async () => {
     setLoadingSnapshots(true);
@@ -177,10 +197,36 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     return () => window.removeEventListener('backup-snapshot-saved', refreshSafetySnapshots);
   }, [refreshSafetySnapshots]);
 
-  const missingFirebaseConfig = useMemo(
-    () => getFirebaseMissingConfig(),
-    []
-  );
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      setSyncState((prev) => {
+        if (prev !== 'offline') return prev;
+        if (!user) return 'not_connected';
+        if (!driveAuthorized) return 'authorization_expired';
+        if (!metadata.fileId) return 'not_linked';
+        return hasPendingChangesRef.current ? 'local_ahead' : 'in_sync';
+      });
+      setMessage((prev) =>
+        prev.includes('Sem conexão')
+          ? 'Conexão restabelecida. Clique em "Sincronizar agora" ou aguarde o autosave.'
+          : prev
+      );
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setSyncState('offline');
+      setMessage('Sem conexão. As alterações continuam salvas neste navegador.');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [driveAuthorized, metadata.fileId, user]);
+
+  const missingFirebaseConfig = useMemo(() => getFirebaseMissingConfig(), []);
 
   useEffect(() => {
     let active = true;
@@ -250,20 +296,35 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     }
   }, [metadata]);
 
+  const hasPendingChanges = useMemo(() => {
+    if (!localHash) return false;
+    if (!metadata.fileId) return !isBackupDataEmpty(data, preservedFields);
+    if (!metadata.lastSyncedDataHash) return true;
+    return localHash !== metadata.lastSyncedDataHash;
+  }, [data, localHash, metadata.fileId, metadata.lastSyncedDataHash, preservedFields]);
+
+  useEffect(() => {
+    hasPendingChangesRef.current = hasPendingChanges;
+  }, [hasPendingChanges]);
+
   useEffect(() => {
     let active = true;
     void hashBackupData(data, preservedFields)
       .then((hash) => {
         if (!active) return;
         setLocalHash(hash);
-        if (
-          metadata.fileId &&
-          metadata.lastSyncedDataHash &&
-          hash !== metadata.lastSyncedDataHash &&
-          syncState === 'in_sync'
-        ) {
-          setSyncState('local_ahead');
-          setMessage('Há alterações locais que ainda não foram enviadas.');
+        if (metadata.fileId && metadata.lastSyncedDataHash) {
+          if (hash !== metadata.lastSyncedDataHash && syncState === 'in_sync') {
+            setSyncState('local_ahead');
+            setMessage('Há alterações locais que ainda não foram enviadas.');
+          } else if (
+            hash === metadata.lastSyncedDataHash &&
+            syncState === 'local_ahead' &&
+            (!remote || remote.dataHash === hash)
+          ) {
+            setSyncState('in_sync');
+            setMessage('O estado local voltou a coincidir com o último backup sincronizado.');
+          }
         }
       })
       .catch((error: unknown) => {
@@ -275,49 +336,11 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     return () => {
       active = false;
     };
-  }, [data, metadata.fileId, metadata.lastSyncedDataHash, preservedFields, syncState]);
-
-  const readRemote = useCallback(
-    async (
-      fileId: string,
-      token: string,
-      currentData: BackupSyncData,
-      currentFields: PreservedBackupFields
-    ): Promise<RemoteSnapshot> => {
-      const document = await readDriveBackup(token, fileId);
-      const parsed = await parseBackupDocument(
-        document.content,
-        baseQuestions,
-        currentData
-      );
-      const dataHash = await hashBackupData(parsed.data, parsed.preservedFields);
-      return {
-        document,
-        parsed,
-        dataHash,
-        envelopeHash: parsed.envelope.sha256 || dataHash,
-      };
-    },
-    [baseQuestions]
-  );
-
-  const updateBaseline = useCallback(
-    (snapshot: RemoteSnapshot, hash: string) => {
-      setMetadata((previous) => ({
-        ...previous,
-        fileId: snapshot.document.metadata.id,
-        lastSyncedDataHash: hash,
-        lastSyncedRemoteHash: snapshot.envelopeHash,
-        lastSyncedRevision: snapshot.parsed.envelope.revision,
-        lastSyncedAt: new Date().toISOString(),
-      }));
-    },
-    []
-  );
+  }, [data, metadata.fileId, metadata.lastSyncedDataHash, preservedFields, remote, syncState]);
 
   const loadRemoteForCurrentFile = useCallback(
     async (token: string, fileId: string, metadataForFile: BackupSyncMetadata) => {
-      const snapshot = await readRemote(fileId, token, data, preservedFields);
+      const snapshot = await readRemoteSnapshot(fileId, token, baseQuestions, data);
       setRemote(snapshot);
       const currentHash = await hashBackupData(data, preservedFields);
       const classification = classifyBackupState(
@@ -332,7 +355,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         : classification;
       setSyncState(state);
       if (state === 'in_sync') {
-        updateBaseline(snapshot, currentHash);
+        const updated = buildUpdatedMetadata(metadataForFile, snapshot, currentHash);
+        setMetadata(updated);
         setMessage('O estado local e o Google Drive estão sincronizados.');
       } else if (state === 'local_ahead') {
         setMessage(
@@ -347,164 +371,52 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       }
       return snapshot;
     },
-    [data, preservedFields, readRemote, updateBaseline]
-  );
-
-  const writeDataToRemote = useCallback(
-    async (
-      token: string,
-      baseSnapshot: RemoteSnapshot,
-      dataToWrite: BackupSyncData,
-      fieldsToWrite: PreservedBackupFields,
-      reason: string
-    ): Promise<boolean> => {
-      const fileId = baseSnapshot.document.metadata.id;
-      await saveSafetySnapshot(
-        {
-          localData: data,
-          preservedFields,
-          remoteDocument: baseSnapshot.document.content,
-        },
-        reason
-      );
-      const latest = await readRemote(fileId, token, data, preservedFields);
-      if (latest.dataHash !== baseSnapshot.dataHash) {
-        setRemote(latest);
-        setSyncState('conflict');
-        setMessage(
-          'O arquivo mudou durante a sincronização. O envio foi interrompido; use as opções de conflito.'
-        );
-        return false;
-      }
-      const nextEnvelope = await createBackupEnvelope(
-        dataToWrite,
-        Math.max(1, baseSnapshot.parsed.envelope.revision + 1),
-        metadata.installationId,
-        fieldsToWrite,
-        baseSnapshot.parsed.envelope
-      );
-      await updateOfficialBackupContent(
-        token,
-        fileId,
-        JSON.stringify(nextEnvelope)
-      );
-      const verified = await readRemote(fileId, token, dataToWrite, fieldsToWrite);
-      const expectedHash = await hashBackupData(dataToWrite, fieldsToWrite);
-      if (verified.dataHash !== expectedHash) {
-        setRemote(verified);
-        setSyncState('conflict');
-        setMessage(
-          'A verificação após o envio encontrou uma versão diferente. O snapshot local e a leitura do Drive foram preservados para recuperação.'
-        );
-        return false;
-      }
-      setRemote(verified);
-      updateBaseline(verified, expectedHash);
-      setSyncState('in_sync');
-      setMessage('Backup enviado e conferido no Google Drive.');
-      return true;
-    },
-    [data, metadata.installationId, preservedFields, readRemote, updateBaseline]
+    [baseQuestions, data, preservedFields]
   );
 
   const syncNow = useCallback(
     async (automatic = false): Promise<void> => {
+      if (automatic && !AUTOSAVE_ENABLED) return;
       if (busyRef.current) return;
-      const token = getValidDriveAccessToken();
-      if (!token) {
-        setDriveAuthorized(false);
-        setSyncState('authorization_expired');
-        setMessage('Autorize o Google Drive novamente para sincronizar.');
-        return;
-      }
-      if (!navigator.onLine) {
-        setSyncState('offline');
-        setMessage('Sem conexão. As alterações continuam salvas neste navegador.');
-        return;
-      }
-      const currentMetadata = readSyncMetadata();
-      if (!currentMetadata.fileId) {
-        setSyncState('not_linked');
-        setMessage('Vincule ou crie o arquivo oficial antes de sincronizar.');
-        return;
-      }
       busyRef.current = true;
-      setBusyLabel(automatic ? 'Autosave em andamento…' : 'Conferindo o Drive…');
+      setBusyLabel(automatic ? 'Autosave em andamento…' : 'Sincronizando com o Google Drive…');
       setSyncState('syncing');
       try {
-        const snapshot = await readRemote(
-          currentMetadata.fileId,
-          token,
+        const outcome = await executeSyncCycle({
           data,
-          preservedFields
-        );
-        setRemote(snapshot);
-        const currentHash = await hashBackupData(data, preservedFields);
-        const classification = classifyBackupState(
-          currentHash,
-          snapshot.dataHash,
-          isBackupDataEmpty(data, preservedFields),
-          isBackupDataEmpty(snapshot.parsed.data, snapshot.parsed.preservedFields),
-          currentMetadata
-        );
-        const effectiveClassification: SyncClassification = snapshot.parsed.isLegacy
-          ? 'local_ahead'
-          : classification;
-        if (effectiveClassification === 'in_sync') {
-          updateBaseline(snapshot, currentHash);
-          setSyncState('in_sync');
-          setMessage(
-            automatic
-              ? 'Autosave: nenhuma alteração para enviar.'
-              : 'Já está sincronizado; nenhum upload foi feito.'
-          );
-          return;
-        }
-        if (effectiveClassification === 'remote_ahead') {
-          setSyncState('remote_ahead');
-          setMessage('O Google Drive tem uma atualização. Confira antes de restaurar ou mesclar.');
-          return;
-        }
-        if (effectiveClassification === 'conflict') {
-          setSyncState('conflict');
-          setMessage('Há mudanças diferentes nos dois lados. Nenhum dado foi enviado.');
-          return;
-        }
-        const fieldsMerge = mergePreservedFields(
           preservedFields,
-          snapshot.parsed.preservedFields
-        );
-        if (fieldsMerge.conflicts.length > 0) {
-          setSyncState('conflict');
-          setMessage(
-            'Existem campos desconhecidos diferentes no backup. Escolha uma versão para preservar esses campos.'
-          );
-          return;
+          baseQuestions,
+          automatic,
+          deps: {
+            getToken: getValidDriveAccessToken,
+            isOnline: () => navigator.onLine,
+            readMetadata: readSyncMetadata,
+            writeMetadata: writeSyncMetadata,
+            saveSnapshot: saveSafetySnapshot,
+            autosaveEnabled: AUTOSAVE_ENABLED,
+          },
+        });
+        setDriveAuthorized(outcome.driveAuthorized);
+        setSyncState(outcome.syncState);
+        setMessage(outcome.message);
+        setMetadata(outcome.metadata);
+        if (outcome.remote) {
+          setRemote(outcome.remote);
         }
-        setBusyLabel('Salvando snapshot e enviando…');
-        await writeDataToRemote(
-          token,
-          snapshot,
-          data,
-          fieldsMerge.fields,
-          automatic ? 'autosave antes de sincronizar' : 'snapshot antes de sincronizar'
-        );
-      } catch (error) {
-        if (error instanceof DriveApiError && error.status === 401) {
-          setDriveAuthorized(false);
-          setSyncState('authorization_expired');
-        } else if (!navigator.onLine) {
-          setSyncState('offline');
-        } else {
-          setSyncState('error');
+        if (
+          AUTOSAVE_ENABLED &&
+          outcome.syncState === 'in_sync' &&
+          outcome.driveAuthorized &&
+          outcome.metadata.fileId
+        ) {
+          setNextAutoSyncAt(Date.now() + AUTOSAVE_INTERVAL_MS);
         }
-        setMessage(error instanceof Error ? error.message : 'Falha ao sincronizar.');
       } finally {
         busyRef.current = false;
         setBusyLabel('');
       }
     },
-    [data, preservedFields, readRemote, updateBaseline, writeDataToRemote]
+    [baseQuestions, data, preservedFields]
   );
 
   useEffect(() => {
@@ -512,7 +424,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   }, [syncNow]);
 
   useEffect(() => {
-    if (!driveAuthorized || !metadata.fileId) {
+    if (!AUTOSAVE_ENABLED || !driveAuthorized || !metadata.fileId) {
       setNextAutoSyncAt(null);
       return;
     }
@@ -534,16 +446,23 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   }, [driveAuthorized, metadata.fileId]);
 
   useEffect(() => {
+    if (!AUTOSAVE_ENABLED) return;
     const attemptPendingSync = () => {
+      if (!hasPendingChangesRef.current) return;
       if (document.visibilityState === 'hidden') {
         void syncNowRef.current(true);
       }
     };
+    const handlePageHide = () => {
+      if (hasPendingChangesRef.current) {
+        void syncNowRef.current(true);
+      }
+    };
     document.addEventListener('visibilitychange', attemptPendingSync);
-    window.addEventListener('pagehide', attemptPendingSync);
+    window.addEventListener('pagehide', handlePageHide);
     return () => {
       document.removeEventListener('visibilitychange', attemptPendingSync);
-      window.removeEventListener('pagehide', attemptPendingSync);
+      window.removeEventListener('pagehide', handlePageHide);
     };
   }, []);
 
@@ -562,17 +481,23 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
 
   const handleDriveAuthorization = async () => {
     setBusyLabel('Aguardando autorização do Drive…');
+    let obtainedToken = false;
     try {
-      const token = await requestDriveAccessToken();
-      setDriveAuthorized(Boolean(token));
+      const token = await requestDriveAccessToken(user?.email || undefined);
+      obtainedToken = Boolean(token);
+      setDriveAuthorized(obtainedToken);
       setSyncState(metadata.fileId ? 'syncing' : 'not_linked');
       setMessage('Acesso drive.file autorizado apenas nesta sessão do navegador.');
       if (metadata.fileId) {
         await loadRemoteForCurrentFile(token, metadata.fileId, metadata);
       }
     } catch (error) {
-      setDriveAuthorized(false);
-      setSyncState('authorization_expired');
+      if (!obtainedToken || (error instanceof DriveApiError && error.status === 401)) {
+        setDriveAuthorized(false);
+        setSyncState('authorization_expired');
+      } else {
+        setSyncState('error');
+      }
       setMessage(error instanceof Error ? error.message : 'Autorização não concluída.');
     } finally {
       setBusyLabel('');
@@ -583,66 +508,43 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     const token = getValidDriveAccessToken();
     if (!token) {
       setSyncState('authorization_expired');
-      setMessage('Autorize o Drive antes de selecionar o arquivo oficial.');
+      setMessage('Autorize o Drive antes de vincular o arquivo oficial.');
       return;
     }
     setBusyLabel('Abrindo o Google Picker…');
     try {
       const selected = await pickOfficialBackupFile(token);
       if (!selected) {
-        setMessage('Seleção cancelada; o vínculo atual foi mantido.');
+        setMessage('Seleção cancelada; nenhum vínculo foi alterado.');
         return;
       }
       if (selected.name !== OFFICIAL_BACKUP_FILENAME) {
         throw new Error('Selecione o arquivo ' + OFFICIAL_BACKUP_FILENAME + '.');
       }
-      if (metadata.fileId && metadata.fileId !== selected.id) {
-        const approved = window.confirm(
-          'Este computador já está vinculado a outro arquivo. Deseja trocar o vínculo local para o arquivo selecionado?'
-        );
-        if (!approved) return;
-      }
-      const snapshot = await readRemote(selected.id, token, data, preservedFields);
-      const nextMetadata: BackupSyncMetadata = {
-        ...metadata,
+      setBusyLabel('Lendo e validando o arquivo selecionado…');
+      const candidate = await preparePendingFileLink({
         fileId: selected.id,
-        lastSyncedDataHash: null,
-        lastSyncedRemoteHash: null,
-        lastSyncedRevision: null,
-        lastSyncedAt: null,
-      };
-      setMetadata(nextMetadata);
-      setRemote(snapshot);
-      const localDataHash = await hashBackupData(data, preservedFields);
-      const classification = snapshot.parsed.isLegacy
-        ? 'local_ahead'
-        : classifyBackupState(
-            localDataHash,
-            snapshot.dataHash,
-            isBackupDataEmpty(data, preservedFields),
-            isBackupDataEmpty(snapshot.parsed.data, snapshot.parsed.preservedFields),
-            nextMetadata
-          );
-      setSyncState(classification);
-      if (classification === 'in_sync') {
-        updateBaseline(snapshot, localDataHash);
-        setMessage('Arquivo oficial vinculado e dados locais conferidos.');
-      } else if (classification === 'remote_ahead') {
-        setMessage('Arquivo vinculado. O Drive contém dados que este computador ainda não tem.');
-      } else if (classification === 'local_ahead') {
-        setMessage('Arquivo vinculado. As alterações locais podem ser enviadas após a conferência.');
-      } else {
-        setMessage('Arquivo vinculado. Há dados diferentes; escolha como resolver o conflito.');
-      }
+        token,
+        data,
+        preservedFields,
+        baseQuestions,
+        metadata,
+      });
+      setPendingLink(candidate);
+      setMessage(
+        'Arquivo oficial localizado (' +
+          selected.id +
+          '). Confirme a vinculação e escolha como proceder; nenhum File ID foi gravado ainda.'
+      );
     } catch (error) {
       setSyncState('error');
-      setMessage(error instanceof Error ? error.message : 'Falha ao vincular arquivo.');
+      setMessage(error instanceof Error ? error.message : 'Falha ao ler o arquivo selecionado.');
     } finally {
       setBusyLabel('');
     }
   };
 
-  const handleCreateOfficialFile = async () => {
+  const handleCreateOfficialFile = () => {
     const token = getValidDriveAccessToken();
     if (!token) {
       setSyncState('authorization_expired');
@@ -650,49 +552,96 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       return;
     }
     if (metadata.fileId) {
-      setMessage('Já há um arquivo vinculado. Selecione outro pelo Picker para trocar o vínculo.');
+      setMessage(
+        'Já há um arquivo vinculado. Use "Vincular arquivo oficial" pelo Picker se precisar trocar o vínculo.'
+      );
       return;
     }
-    const approved = window.confirm(
-      'Será criado no seu Google Drive um único arquivo chamado ' +
+    setPendingConfirm({
+      title: 'Criar ou localizar arquivo oficial único',
+      message:
+        'Será verificado se já existe ' +
         OFFICIAL_BACKUP_FILENAME +
-        ' com os dados atuais deste navegador. Continuar?'
+        ' no seu Google Drive. Se existir, a criação será interrompida e você escolherá se deseja vincular sem duplicar; caso contrário, será criado um único arquivo oficial com os dados atuais.',
+      confirmLabel: 'Continuar',
+      onConfirm: async () => {
+        setBusyLabel('Verificando/criando arquivo oficial…');
+        setSyncState('syncing');
+        try {
+          const result = await createOrLinkOfficialBackupFile({
+            token,
+            data,
+            preservedFields,
+            baseQuestions,
+            metadata,
+            writeMetadata: writeSyncMetadata,
+          });
+          if (result.requiresLinkConfirmation && result.pendingLink) {
+            setPendingLink(result.pendingLink);
+            setSyncState(metadata.fileId ? result.syncState : 'not_linked');
+            setMessage(result.message);
+            return;
+          }
+          setMetadata(result.metadata);
+          setRemote(result.remote);
+          setSyncState(result.syncState);
+          setMessage(result.message);
+        } catch (error) {
+          if (error instanceof DriveApiError && error.status === 401) {
+            setDriveAuthorized(false);
+            setSyncState('authorization_expired');
+          } else {
+            setSyncState('error');
+          }
+          setMessage(
+            error instanceof Error ? error.message : 'Falha ao criar o arquivo oficial.'
+          );
+        } finally {
+          setBusyLabel('');
+        }
+      },
+    });
+  };
+
+  const handleCancelPendingLink = () => {
+    setPendingLink(null);
+    setSyncState(
+      metadata.fileId ? (hasPendingChanges ? 'local_ahead' : 'in_sync') : 'not_linked'
     );
-    if (!approved) return;
-    setBusyLabel('Criando o arquivo oficial…');
-    setSyncState('syncing');
+    setMessage('Vinculação cancelada; nenhum File ID foi gravado e os dados locais permanecem intactos.');
+  };
+
+  const handleResolvePendingLink = async (decision: PendingLinkDecision) => {
+    if (!pendingLink) return;
+    const token = getValidDriveAccessToken();
+    if (!token) {
+      setDriveAuthorized(false);
+      setSyncState('authorization_expired');
+      setMessage('Autorize o Google Drive novamente para confirmar a vinculação.');
+      return;
+    }
+    setBusyLabel('Aplicando decisão de vinculação…');
     try {
-      const envelope = await createBackupEnvelope(
+      const outcome = await confirmPendingFileLink({
+        candidate: pendingLink,
+        decision,
+        token,
         data,
-        1,
-        metadata.installationId,
-        preservedFields
-      );
-      const content = JSON.stringify(envelope);
-      const created = await createOfficialBackupFile(token, content);
-      const nextMetadata: BackupSyncMetadata = {
-        ...metadata,
-        fileId: created.id,
-        lastSyncedDataHash: null,
-        lastSyncedRemoteHash: null,
-        lastSyncedRevision: null,
-        lastSyncedAt: null,
-      };
-      setMetadata(nextMetadata);
-      const verified = await readRemote(created.id, token, data, preservedFields);
-      const expectedHash = await hashBackupData(data, preservedFields);
-      if (verified.dataHash !== expectedHash) {
-        setRemote(verified);
-        setSyncState('conflict');
-        setMessage(
-          'O arquivo foi criado, mas a conferência retornou outra versão. O vínculo foi mantido e nenhum dado local foi removido.'
-        );
-        return;
+        preservedFields,
+        baseQuestions,
+        metadata,
+        applyRemoteData: async (nextData, nextFields, reason, remoteDoc) =>
+          onApplyData(nextData, nextFields, reason, remoteDoc, { skipConfirm: true }),
+        saveSnapshot: saveSafetySnapshot,
+        writeMetadata: writeSyncMetadata,
+      });
+      if (outcome.applied) {
+        setPendingLink(null);
+        setMetadata(outcome.metadata);
+        setRemote(outcome.remote);
       }
-      setRemote(verified);
-      updateBaseline(verified, expectedHash);
-      setSyncState('in_sync');
-      setMessage('Arquivo oficial criado, vinculado e conferido.');
+      setSyncState(outcome.syncState);
+      setMessage(outcome.message);
     } catch (error) {
       if (error instanceof DriveApiError && error.status === 401) {
         setDriveAuthorized(false);
@@ -700,121 +649,263 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       } else {
         setSyncState('error');
       }
-      setMessage(error instanceof Error ? error.message : 'Falha ao criar o arquivo oficial.');
+      setMessage(
+        error instanceof Error ? error.message : 'Falha ao confirmar a vinculação do arquivo.'
+      );
     } finally {
       setBusyLabel('');
     }
   };
 
-  const handleUseRemote = async () => {
-    if (!remote) return;
-    try {
+  const applyRemoteSnapshotWithSafety = useCallback(
+    async (targetRemote: RemoteBackupSnapshot) => {
       const applied = await onApplyData(
-        remote.parsed.data,
-        remote.parsed.preservedFields,
+        targetRemote.parsed.data,
+        targetRemote.parsed.preservedFields,
         'restauração do Google Drive',
-        remote.document.content
+        targetRemote.document.content,
+        { skipConfirm: true }
       );
       if (!applied) {
         setMessage('Restauração cancelada; os dados locais foram mantidos.');
         return;
       }
-      await savePreservedFields(remote.parsed.preservedFields);
-      updateBaseline(remote, remote.dataHash);
+      await savePreservedFields(targetRemote.parsed.preservedFields);
+      const updated = buildUpdatedMetadata(metadata, targetRemote, targetRemote.dataHash);
+      setMetadata(updated);
       setSyncState('in_sync');
-      setMessage('Dados do Drive aplicados após snapshot local e verificação.');
-    } catch (error) {
-      setSyncState('error');
-      setMessage(error instanceof Error ? error.message : 'Falha ao restaurar do Drive.');
-    }
-  };
+      setMessage('Backup do Google Drive restaurado com snapshot local prévio e verificação SHA-256.');
+    },
+    [metadata, onApplyData]
+  );
 
-  const handleKeepLocal = async () => {
-    if (!remote) return;
+  const handleRestoreFromDrive = async () => {
     const token = getValidDriveAccessToken();
     if (!token) {
+      setDriveAuthorized(false);
       setSyncState('authorization_expired');
+      setMessage('Autorize o Google Drive antes de restaurar o backup.');
       return;
     }
-    if (
-      !window.confirm(
-        'Os dados locais vão substituir o conteúdo atual do arquivo oficial. Um snapshot local será gravado antes do envio. Deseja continuar?'
-      )
-    ) {
+    if (!metadata.fileId) {
+      setSyncState('not_linked');
+      setMessage('Vincule o arquivo oficial antes de restaurar.');
       return;
     }
-    setBusyLabel('Salvando snapshot e enviando…');
-    setSyncState('syncing');
+    setBusyLabel('Lendo e validando o backup do Google Drive…');
     try {
-      const fieldsMerge = mergePreservedFields(
-        preservedFields,
-        remote.parsed.preservedFields
+      const latestRemote = await readRemoteSnapshot(
+        metadata.fileId,
+        token,
+        baseQuestions,
+        data
       );
-      if (fieldsMerge.conflicts.length > 0) {
-        setSyncState('conflict');
-        setMessage('Campos desconhecidos divergentes impedem a substituição segura.');
+      setRemote(latestRemote);
+      const remoteEmpty = isBackupDataEmpty(
+        latestRemote.parsed.data,
+        latestRemote.parsed.preservedFields
+      );
+      const localEmpty = isBackupDataEmpty(data, preservedFields);
+      if (remoteEmpty && !localEmpty) {
+        setPendingConfirm({
+          title: 'Atenção: backup do Drive está vazio',
+          message:
+            'O arquivo no Google Drive possui 0 registros, enquanto este computador possui ' +
+            countData(data) +
+            ' registro(s). Restaurar um backup vazio substituirá os dados atuais (um snapshot local será salvo antes). Deseja realmente aplicar?',
+          confirmLabel: 'Aplicar mesmo assim',
+          danger: true,
+          onConfirm: async () => {
+            await applyRemoteSnapshotWithSafety(latestRemote);
+          },
+        });
         return;
       }
-      await writeDataToRemote(
-        token,
-        remote,
-        data,
-        fieldsMerge.fields,
-        'substituição confirmada pelo usuário'
-      );
+      if (!localEmpty) {
+        setPendingConfirm({
+          title: 'Restaurar backup do Google Drive',
+          message:
+            'O arquivo oficial possui ' +
+            countData(latestRemote.parsed.data) +
+            ' registro(s) (revisão ' +
+            latestRemote.parsed.envelope.revision +
+            '). Antes de restaurar, um snapshot local completo será salvo no IndexedDB. Deseja continuar?',
+          confirmLabel: 'Restaurar backup',
+          onConfirm: async () => {
+            await applyRemoteSnapshotWithSafety(latestRemote);
+          },
+        });
+        return;
+      }
+      await applyRemoteSnapshotWithSafety(latestRemote);
     } catch (error) {
-      setSyncState('error');
-      setMessage(error instanceof Error ? error.message : 'Falha ao manter os dados locais.');
+      if (error instanceof DriveApiError && error.status === 401) {
+        setDriveAuthorized(false);
+        setSyncState('authorization_expired');
+      } else {
+        setSyncState('error');
+      }
+      setMessage(
+        error instanceof Error ? error.message : 'Falha ao ler/restaurar backup do Drive.'
+      );
     } finally {
       setBusyLabel('');
     }
   };
 
+  const handleUseRemote = () => {
+    if (!remote) return;
+    const remoteEmpty = isBackupDataEmpty(remote.parsed.data, remote.parsed.preservedFields);
+    const localEmpty = isBackupDataEmpty(data, preservedFields);
+    setPendingConfirm({
+      title: remoteEmpty && !localEmpty ? 'Atenção: backup do Drive está vazio' : 'Utilizar dados do Google Drive',
+      message:
+        remoteEmpty && !localEmpty
+          ? 'O backup remoto está vazio e este computador possui ' +
+            countData(data) +
+            ' registro(s). Um snapshot local será salvo antes. Confirmar substituição?'
+          : 'Os dados do Google Drive (' +
+            countData(remote.parsed.data) +
+            ' registro(s), revisão ' +
+            remote.parsed.envelope.revision +
+            ') serão aplicados após salvar um snapshot local. Confirmar?',
+      confirmLabel: 'Aplicar dados do Drive',
+      danger: remoteEmpty && !localEmpty,
+      onConfirm: async () => {
+        setBusyLabel('Criando snapshot e aplicando dados do Drive…');
+        try {
+          await applyRemoteSnapshotWithSafety(remote);
+        } catch (error) {
+          setSyncState('error');
+          setMessage(error instanceof Error ? error.message : 'Falha ao restaurar do Drive.');
+        } finally {
+          setBusyLabel('');
+        }
+      },
+    });
+  };
+
+  const handleKeepLocal = () => {
+    if (!remote) return;
+    const token = getValidDriveAccessToken();
+    if (!token) {
+      setDriveAuthorized(false);
+      setSyncState('authorization_expired');
+      return;
+    }
+    setPendingConfirm({
+      title: 'Manter dados deste computador',
+      message:
+        'Os dados locais (' +
+        countData(data) +
+        ' registro(s)) vão substituir a versão atual do arquivo oficial no Google Drive. Um snapshot local e uma cópia da versão do Drive serão salvos antes do envio.',
+      confirmLabel: 'Enviar dados locais',
+      onConfirm: async () => {
+        setBusyLabel('Salvando snapshot e enviando…');
+        setSyncState('syncing');
+        try {
+          const fieldsMerge = mergePreservedFields(
+            preservedFields,
+            remote.parsed.preservedFields
+          );
+          if (fieldsMerge.conflicts.length > 0) {
+            setSyncState('conflict');
+            setMessage('Campos desconhecidos divergentes impedem a substituição segura.');
+            return;
+          }
+          const result = await writeBackupToDriveWithGuard({
+            token,
+            baseSnapshot: remote,
+            localData: data,
+            localFields: preservedFields,
+            dataToWrite: data,
+            fieldsToWrite: fieldsMerge.fields,
+            baseQuestions,
+            metadata,
+            reason: 'substituição confirmada pelo usuário',
+            deps: {
+              saveSnapshot: saveSafetySnapshot,
+              writeMetadata: writeSyncMetadata,
+            },
+          });
+          setRemote(result.remote);
+          setMetadata(result.metadata);
+          setSyncState(result.syncState);
+          setMessage(result.message);
+        } catch (error) {
+          if (error instanceof DriveApiError && error.status === 401) {
+            setDriveAuthorized(false);
+            setSyncState('authorization_expired');
+          } else {
+            setSyncState('error');
+          }
+          setMessage(error instanceof Error ? error.message : 'Falha ao manter os dados locais.');
+        } finally {
+          setBusyLabel('');
+        }
+      },
+    });
+  };
+
   const handleSafeMerge = async () => {
     if (!remote) return;
-    const result = mergeBackupData(data, remote.parsed.data);
-    const fields = mergePreservedFields(
-      preservedFields,
-      remote.parsed.preservedFields
-    );
-    const conflicts = [...result.conflicts, ...fields.conflicts];
-    if (conflicts.length > 0) {
+    const prepared = prepareSafeMerge(data, preservedFields, remote);
+    if (prepared.conflicts.length > 0) {
       setMessage(
         'Mesclagem segura interrompida: ' +
-          conflicts.length +
-          ' registro(s) têm versões diferentes. Escolha os dados locais ou os do Drive.'
+          prepared.conflicts.length +
+          ' registro(s) têm versões divergentes. Escolha explicitamente manter os dados locais ou usar os do Drive.'
       );
       setSyncState('conflict');
       return;
     }
     const token = getValidDriveAccessToken();
     if (!token) {
+      setDriveAuthorized(false);
       setSyncState('authorization_expired');
       return;
     }
     setBusyLabel('Mesclando os registros sem duplicação…');
     try {
       const applied = await onApplyData(
-        result.data,
-        fields.fields,
+        prepared.mergedData,
+        prepared.mergedFields,
         'mesclagem segura de backup',
-        remote.document.content
+        remote.document.content,
+        { skipConfirm: true }
       );
       if (!applied) {
         setMessage('Mesclagem cancelada; os dados locais foram mantidos.');
         return;
       }
-      const mergedHash = await hashBackupData(result.data, fields.fields);
-      await writeDataToRemote(
+      const mergedHash = await hashBackupData(prepared.mergedData, prepared.mergedFields);
+      const result = await writeBackupToDriveWithGuard({
         token,
-        remote,
-        result.data,
-        fields.fields,
-        'snapshot antes de mesclar os dois dispositivos'
-      );
+        baseSnapshot: remote,
+        localData: data,
+        localFields: preservedFields,
+        dataToWrite: prepared.mergedData,
+        fieldsToWrite: prepared.mergedFields,
+        baseQuestions,
+        metadata,
+        reason: 'snapshot antes de mesclar os dois dispositivos',
+        deps: {
+          saveSnapshot: saveSafetySnapshot,
+          writeMetadata: writeSyncMetadata,
+        },
+      });
       setLocalHash(mergedHash);
+      setRemote(result.remote);
+      setMetadata(result.metadata);
+      setSyncState(result.syncState);
+      setMessage(result.message);
     } catch (error) {
-      setSyncState('error');
+      if (error instanceof DriveApiError && error.status === 401) {
+        setDriveAuthorized(false);
+        setSyncState('authorization_expired');
+      } else {
+        setSyncState('error');
+      }
       setMessage(error instanceof Error ? error.message : 'Falha ao mesclar os backups.');
     } finally {
       setBusyLabel('');
@@ -824,6 +915,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
   const handleDisconnect = async () => {
     clearDriveAccessToken();
     setDriveAuthorized(false);
+    setPendingLink(null);
     if (auth) {
       try {
         await disconnectFirebaseUser(auth);
@@ -833,7 +925,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
     }
     setUser(null);
     setSyncState('not_connected');
-    setMessage('Conta desconectada. Os dados locais e o vínculo do arquivo foram mantidos.');
+    setMessage('Conta Google desconectada. Os dados locais e o vínculo do arquivo foram mantidos.');
   };
 
   const handleRestoreSafetySnapshot = async (id: string) => {
@@ -891,12 +983,30 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           ? 'text-blue-700 bg-blue-50 border-blue-200'
           : 'text-amber-800 bg-amber-50 border-amber-200';
 
-  const nextSyncLabel = nextAutoSyncAt
-    ? new Date(nextAutoSyncAt).toLocaleTimeString('pt-BR', {
-        hour: '2-digit',
-        minute: '2-digit',
-      })
-    : 'Aguardando autorização e vínculo do arquivo';
+  const nextSyncLabel = !AUTOSAVE_ENABLED
+    ? 'Desativado temporariamente (homologação — apenas sincronização manual)'
+    : nextAutoSyncAt
+      ? new Date(nextAutoSyncAt).toLocaleTimeString('pt-BR', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : 'Aguardando autorização e vínculo do arquivo';
+
+  const connectionLabel = !isOnline
+    ? 'Offline (sem internet)'
+    : user && driveAuthorized
+      ? 'Conectado (Firebase + Google Drive)'
+      : user
+        ? 'Conectado ao Google (Drive aguardando autorização)'
+        : 'Desconectado';
+
+  const pendingChangesLabel = !metadata.fileId
+    ? isBackupDataEmpty(data, preservedFields)
+      ? 'Nenhum registro local pendente'
+      : countData(data) + ' registro(s) locais aguardando vínculo do arquivo oficial'
+    : hasPendingChanges
+      ? 'Sim — alterações locais aguardando envio (' + countData(data) + ' registro(s))'
+      : 'Não — dados locais em dia com a última sincronização';
 
   return (
     <section className="space-y-5" aria-labelledby="backup-sync-title">
@@ -907,17 +1017,150 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
             Proteção de dados pessoais
           </div>
           <h1 id="backup-sync-title" className="ui-page-title mt-2">
-            Backup e sincronização Google Drive
+            BACKUP E SINCRONIZAÇÃO GOOGLE DRIVE
           </h1>
           <p className="ui-page-subtitle mt-2 max-w-3xl">
             Sincronize provas próprias, respostas, desempenho, simulados e marcações de estudo.
             O banco original do aplicativo fica nos arquivos da aplicação e não é duplicado no backup.
           </p>
         </div>
-        <div className={'rounded-xl border px-3 py-2 text-xs font-bold tracking-wide ' + statusTone}>
-          {STATE_LABELS[syncState]}
+        <div className="text-right">
+          <div className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Estado atual
+          </div>
+          <div className={'rounded-xl border px-3 py-2 text-xs font-bold tracking-wide ' + statusTone}>
+            {STATE_LABELS[syncState]}
+          </div>
         </div>
       </header>
+
+      {pendingLink && (
+        <div
+          role="alertdialog"
+          aria-labelledby="backup-pending-link-title"
+          className="ui-card space-y-3 border-2 border-amber-300 bg-amber-50/80 p-5"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+            <div className="space-y-1">
+              <h2 id="backup-pending-link-title" className="text-sm font-bold text-[var(--text-primary)]">
+                Confirmar vinculação com {OFFICIAL_BACKUP_FILENAME}
+              </h2>
+              <p className="text-sm text-[var(--text-secondary)]">
+                Arquivo encontrado no Google Drive (File ID:{' '}
+                <span className="break-all font-mono text-xs">{pendingLink.fileId}</span>). Nenhum
+                vínculo foi salvo neste navegador ainda e nenhum dado local ou remoto foi alterado.
+              </p>
+              <p className="text-xs text-[var(--text-muted)]">
+                Este computador: {countData(data)} registro(s) · Google Drive:{' '}
+                {countData(pendingLink.remote.parsed.data)} registro(s) · revisão{' '}
+                {pendingLink.remote.parsed.envelope.revision} · atualizado em{' '}
+                {formatDate(pendingLink.remote.parsed.envelope.updatedAt)}
+              </p>
+              {!pendingLink.canSafeMerge && pendingLink.mergeConflicts.length > 0 && (
+                <p className="text-xs font-medium text-rose-700">
+                  Há {pendingLink.mergeConflicts.length} registro(s) divergente(s); escolha restaurar do Drive, manter os dados deste computador ou apenas vincular.
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              className="ui-btn-secondary"
+              disabled={Boolean(busyLabel)}
+              onClick={handleCancelPendingLink}
+            >
+              Cancelar
+            </button>
+            {pendingLink.classification !== 'in_sync' && (
+              <>
+                <button
+                  type="button"
+                  className="ui-btn-secondary"
+                  disabled={Boolean(busyLabel)}
+                  onClick={() => void handleResolvePendingLink('use_remote')}
+                >
+                  Vincular e restaurar do Drive
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn-secondary"
+                  disabled={Boolean(busyLabel) || !pendingLink.canSafeMerge}
+                  onClick={() => void handleResolvePendingLink('safe_merge')}
+                >
+                  Vincular e mesclar (seguro)
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn-secondary"
+                  disabled={Boolean(busyLabel)}
+                  onClick={() => void handleResolvePendingLink('keep_local')}
+                >
+                  Vincular e manter dados deste PC
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="ui-btn-primary"
+              disabled={Boolean(busyLabel)}
+              onClick={() => void handleResolvePendingLink('link_only')}
+            >
+              {pendingLink.classification === 'in_sync'
+                ? 'Confirmar vínculo'
+                : 'Apenas vincular File ID'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingConfirm && (
+        <div
+          role="alertdialog"
+          aria-labelledby="backup-inline-confirm-title"
+          className={
+            'ui-card space-y-3 border-2 p-5 ' +
+            (pendingConfirm.danger
+              ? 'border-rose-300 bg-rose-50/70'
+              : 'border-amber-300 bg-amber-50/70')
+          }
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+            <div>
+              <h2 id="backup-inline-confirm-title" className="text-sm font-bold text-[var(--text-primary)]">
+                {pendingConfirm.title}
+              </h2>
+              <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                {pendingConfirm.message}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              className="ui-btn-secondary"
+              disabled={Boolean(busyLabel)}
+              onClick={() => setPendingConfirm(null)}
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="ui-btn-primary"
+              disabled={Boolean(busyLabel)}
+              onClick={() => {
+                const action = pendingConfirm.onConfirm;
+                setPendingConfirm(null);
+                void action();
+              }}
+            >
+              {pendingConfirm.confirmLabel}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <article className="ui-card space-y-4 p-5">
@@ -928,24 +1171,31 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           {!isFirebaseConfigured() && (
             <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
               <p className="font-semibold">Firebase ainda não configurado</p>
-              <p className="mt-1">Crie um projeto exclusivo e preencha estas variáveis no ambiente local:</p>
+              <p className="mt-1">
+                Preencha os campos públicos abaixo em{' '}
+                <code className="font-mono text-xs">src/services/backupSync/driveIntegrationConfig.ts</code>:
+              </p>
               <ul className="mt-2 list-inside list-disc font-mono text-xs">
                 {missingFirebaseConfig.map((key) => <li key={key}>{key}</li>)}
               </ul>
             </div>
           )}
-          <div className="space-y-1 text-sm text-[var(--text-secondary)]">
+          <div className="space-y-1.5 text-sm text-[var(--text-secondary)]">
             <p>
-              <span className="font-medium text-[var(--text-primary)]">Firebase:</span>{' '}
-              {authLoading ? 'verificando…' : user?.email || 'desconectado'}
+              <span className="font-medium text-[var(--text-primary)]">Status da conexão:</span>{' '}
+              {authLoading ? 'verificando…' : connectionLabel}
             </p>
             <p>
-              <span className="font-medium text-[var(--text-primary)]">Drive:</span>{' '}
+              <span className="font-medium text-[var(--text-primary)]">Conta conectada:</span>{' '}
+              {authLoading ? 'verificando…' : user?.email || 'Nenhuma conta conectada'}
+            </p>
+            <p>
+              <span className="font-medium text-[var(--text-primary)]">Autorização Drive:</span>{' '}
               {driveAuthorized ? 'autorizado nesta sessão' : 'não autorizado nesta sessão'}
             </p>
             <p>
-              <span className="font-medium text-[var(--text-primary)]">Escopo:</span>{' '}
-              drive.file
+              <span className="font-medium text-[var(--text-primary)]">Escopo mínimo:</span>{' '}
+              https://www.googleapis.com/auth/drive.file
             </p>
             <p>
               <span className="font-medium text-[var(--text-primary)]">Token Drive:</span>{' '}
@@ -957,7 +1207,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               <button
                 type="button"
                 className="ui-btn-secondary"
-                onClick={handleDriveAuthorization}
+                onClick={() => void handleDriveAuthorization()}
                 disabled={Boolean(busyLabel) || !hasGoogleDriveOAuthConfig()}
               >
                 <ShieldCheck className="h-4 w-4" />
@@ -966,18 +1216,18 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               <button
                 type="button"
                 className="ui-btn-secondary"
-                onClick={handleDisconnect}
+                onClick={() => void handleDisconnect()}
                 disabled={Boolean(busyLabel)}
               >
                 <LogOut className="h-4 w-4" />
-                Desconectar
+                Desconectar Google
               </button>
             </div>
           ) : (
             <button
               type="button"
               className="ui-btn-primary"
-              onClick={handleSignIn}
+              onClick={() => void handleSignIn()}
               disabled={!auth || authLoading || Boolean(busyLabel)}
             >
               <LogIn className="h-4 w-4" />
@@ -986,7 +1236,8 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           )}
           {!hasGoogleDriveOAuthConfig() && (
             <p className="text-xs text-[var(--text-muted)]">
-              Configure VITE_GOOGLE_CLIENT_ID antes da autorização. Escolha no OAuth a mesma conta exibida acima.
+              Preencha <code className="font-mono">clientId</code> (e campos do Picker) em{' '}
+              <code className="font-mono">src/services/backupSync/driveIntegrationConfig.ts</code> antes de autorizar.
             </p>
           )}
         </article>
@@ -994,11 +1245,11 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
         <article className="ui-card space-y-4 p-5">
           <h2 className="flex items-center gap-2 text-base font-semibold">
             <FileCheck2 className="h-4 w-4 text-[var(--brand-primary)]" />
-            Arquivo oficial
+            Arquivo oficial único
           </h2>
-          <div className="space-y-1 text-sm text-[var(--text-secondary)]">
+          <div className="space-y-1.5 text-sm text-[var(--text-secondary)]">
             <p>
-              <span className="font-medium text-[var(--text-primary)]">Nome:</span>{' '}
+              <span className="font-medium text-[var(--text-primary)]">Nome do arquivo oficial:</span>{' '}
               {OFFICIAL_BACKUP_FILENAME}
             </p>
             <p>
@@ -1008,11 +1259,15 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               </span>
             </p>
             <p>
-              <span className="font-medium text-[var(--text-primary)]">Última confirmação:</span>{' '}
+              <span className="font-medium text-[var(--text-primary)]">Última sincronização:</span>{' '}
               {formatDate(metadata.lastSyncedAt)}
             </p>
             <p>
-              <span className="font-medium text-[var(--text-primary)]">Próximo autosave:</span>{' '}
+              <span className="font-medium text-[var(--text-primary)]">Alterações pendentes:</span>{' '}
+              {pendingChangesLabel}
+            </p>
+            <p>
+              <span className="font-medium text-[var(--text-primary)]">Próxima sincronização automática:</span>{' '}
               {nextSyncLabel}
             </p>
           </div>
@@ -1021,16 +1276,16 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               type="button"
               className="ui-btn-secondary"
               onClick={() => void handleSelectFile()}
-              disabled={!driveAuthorized || Boolean(busyLabel)}
+              disabled={!driveAuthorized || Boolean(busyLabel) || Boolean(pendingLink)}
             >
               <Link2 className="h-4 w-4" />
-              Vincular pelo Picker
+              Vincular arquivo oficial
             </button>
             <button
               type="button"
               className="ui-btn-secondary"
-              onClick={() => void handleCreateOfficialFile()}
-              disabled={!driveAuthorized || Boolean(busyLabel) || Boolean(metadata.fileId)}
+              onClick={handleCreateOfficialFile}
+              disabled={!driveAuthorized || Boolean(busyLabel) || Boolean(metadata.fileId) || Boolean(pendingLink)}
             >
               <CloudUpload className="h-4 w-4" />
               Criar arquivo oficial
@@ -1044,7 +1299,7 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
           <div>
             <h2 className="text-base font-semibold">Estado da sincronização</h2>
             <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              {message || 'Conecte a conta, autorize drive.file e vincule o arquivo oficial.'}
+              {message || 'Conecte a conta Google, autorize o acesso ao Drive e vincule ou crie o arquivo oficial.'}
             </p>
             {busyLabel && (
               <p className="mt-2 flex items-center gap-2 text-sm text-blue-700">
@@ -1066,9 +1321,19 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
             <button
               type="button"
               className="ui-btn-secondary"
+              onClick={() => void handleRestoreFromDrive()}
+              disabled={!driveAuthorized || !metadata.fileId || Boolean(busyLabel)}
+            >
+              <CloudDownload className="h-4 w-4" />
+              Restaurar backup
+            </button>
+            <button
+              type="button"
+              className="ui-btn-secondary"
               onClick={() => {
                 const token = getValidDriveAccessToken();
                 if (!token) {
+                  setDriveAuthorized(false);
                   setSyncState('authorization_expired');
                   setMessage('Autorize novamente para consultar o Drive.');
                   return;
@@ -1080,7 +1345,12 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
                 setBusyLabel('Consultando a versão remota…');
                 void loadRemoteForCurrentFile(token, metadata.fileId, metadata)
                   .catch((error: unknown) => {
-                    setSyncState('error');
+                    if (error instanceof DriveApiError && error.status === 401) {
+                      setDriveAuthorized(false);
+                      setSyncState('authorization_expired');
+                    } else {
+                      setSyncState('error');
+                    }
                     setMessage(error instanceof Error ? error.message : 'Falha ao consultar o Drive.');
                   })
                   .finally(() => setBusyLabel(''));
@@ -1105,10 +1375,10 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
               <button type="button" className="ui-btn-secondary" onClick={() => void handleSafeMerge()} disabled={Boolean(busyLabel)}>
                 Mesclar quando for seguro
               </button>
-              <button type="button" className="ui-btn-secondary" onClick={() => void handleKeepLocal()} disabled={Boolean(busyLabel)}>
+              <button type="button" className="ui-btn-secondary" onClick={handleKeepLocal} disabled={Boolean(busyLabel)}>
                 Manter dados deste computador
               </button>
-              <button type="button" className="ui-btn-secondary" onClick={() => void handleUseRemote()} disabled={Boolean(busyLabel)}>
+              <button type="button" className="ui-btn-secondary" onClick={handleUseRemote} disabled={Boolean(busyLabel)}>
                 Utilizar dados do Google Drive
               </button>
             </div>
@@ -1124,25 +1394,25 @@ export const BackupSyncView: React.FC<BackupSyncViewProps> = ({
       </article>
 
       <article className="ui-card space-y-3 p-5">
-        <h2 className="text-base font-semibold">Backup local e preparação dos serviços</h2>
+        <h2 className="text-base font-semibold">Backup manual e segurança</h2>
         <div className="flex flex-wrap gap-2">
           <button type="button" className="ui-btn-secondary" onClick={onExportManual}>
             Exportar JSON
           </button>
           <button type="button" className="ui-btn-secondary" onClick={onImportManual}>
-            Importar JSON com snapshot
+            Importar JSON
           </button>
         </div>
         <p className="text-xs leading-5 text-[var(--text-muted)]">
-          O autosave tenta enviar a cada 20 minutos somente se houver mudanças e a autorização continuar válida.
-          Se o token expirar ou a rede cair, os dados permanecem locais e o envio fica pendente.
+          {AUTOSAVE_ENABLED
+            ? 'O autosave tenta enviar a cada 20 minutos somente se houver mudanças e a autorização continuar válida. Se o token expirar ou a rede cair, os dados permanecem locais e o envio fica pendente.'
+            : 'Nesta etapa de homologação inicial, o envio automático (autosave de 20 minutos e envio ao fechar/ocultar a página) está temporariamente desativado. Utilize "Sincronizar agora" manualmente quando desejar enviar.'}{' '}
           O login Firebase usa sessão somente em memória; após recarregar a página, conecte-se novamente.
         </p>
         <p className="text-xs leading-5 text-[var(--text-muted)]">
           Para evitar perda em edições simultâneas, o app lê o arquivo antes e depois do envio, guarda snapshot
           local e interrompe conflitos detectados. O Drive v3 não documenta um compare-and-swap atômico para
           essa atualização de conteúdo; por isso, evite sincronizar dois dispositivos ao mesmo tempo.
-          O envio ao fechar a página é apenas uma tentativa e não é garantido pelo navegador.
         </p>
         <p className="text-xs leading-5 text-[var(--text-muted)]">
           Configure separadamente Firebase, Drive API e Picker no projeto exclusivo. As chaves públicas do

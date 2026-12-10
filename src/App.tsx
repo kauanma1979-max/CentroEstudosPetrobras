@@ -70,6 +70,10 @@ import {
   savePreservedFields,
   saveSafetySnapshot,
 } from './services/backupSync/backupStore';
+import {
+  isQuotaExceededError,
+  persistUserStoresAtomically,
+} from './services/backupSync/syncController';
 import type { BackupSyncData, PreservedBackupFields } from './services/backupSync/types';
 import { OverviewParetoView } from './components/OverviewParetoView';
 import { OriginalQuestionsBankView } from './components/OriginalQuestionsBankView';
@@ -289,6 +293,19 @@ export default function App() {
     type: 'ok' | 'error';
     message: string;
   } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    resolve: (approved: boolean) => void;
+  } | null>(null);
+
+  const requestInAppConfirmation = useCallback(
+    (title: string, message: string): Promise<boolean> =>
+      new Promise((resolve) => {
+        setConfirmDialog({ title, message, resolve });
+      }),
+    []
+  );
 
   const handleAttachPdf = useCallback((filename: string, url: string) => {
     setAttachedPdfs((prev) => {
@@ -387,16 +404,26 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(LS_CUSTOM_EXAMS, JSON.stringify(customQuestions));
-    } catch {
-      // Ignore quota errors
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setBackupStatus({
+          type: 'error',
+          message: 'Limite de espaço local atingido ao salvar provas próprias.',
+        });
+      }
     }
   }, [customQuestions]);
 
   useEffect(() => {
     try {
       localStorage.setItem(LS_PERFORMANCE, JSON.stringify(performanceMap));
-    } catch {
-      // Ignore quota errors
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setBackupStatus({
+          type: 'error',
+          message: 'Limite de espaço local atingido ao salvar desempenho.',
+        });
+      }
     }
   }, [performanceMap]);
 
@@ -406,16 +433,26 @@ export default function App() {
         LS_REASONING_OVERRIDES,
         JSON.stringify(reasoningOverrides)
       );
-    } catch {
-      // Ignore quota errors
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setBackupStatus({
+          type: 'error',
+          message: 'Limite de espaço local atingido ao salvar classificações.',
+        });
+      }
     }
   }, [reasoningOverrides]);
 
   useEffect(() => {
     try {
       localStorage.setItem(LS_DISTRACTOR_STUDIES, JSON.stringify(studiesMap));
-    } catch {
-      // Ignore quota errors
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setBackupStatus({
+          type: 'error',
+          message: 'Limite de espaço local atingido ao salvar estudos de distratores.',
+        });
+      }
     }
   }, [studiesMap]);
 
@@ -425,8 +462,13 @@ export default function App() {
         LS_STUDENT_ATTEMPTS,
         JSON.stringify(studentAttempts)
       );
-    } catch {
-      // Ignore quota errors
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setBackupStatus({
+          type: 'error',
+          message: 'Limite de espaço local atingido ao salvar histórico de respostas.',
+        });
+      }
     }
   }, [studentAttempts]);
 
@@ -619,12 +661,14 @@ export default function App() {
     data: BackupSyncData,
     preservedFields: PreservedBackupFields,
     reason: string,
-    remoteDocument?: unknown
+    remoteDocument?: unknown,
+    options?: { skipConfirm?: boolean }
   ): Promise<boolean> => {
     const currentPreservedFields = await readPreservedFields();
-    if (!isBackupDataEmpty(backupSyncData, currentPreservedFields)) {
-      const approved = window.confirm(
-        'A operação vai aplicar dados de backup sobre os dados atuais deste navegador. Antes disso será criado um snapshot local. Deseja continuar?'
+    if (!options?.skipConfirm && !isBackupDataEmpty(backupSyncData, currentPreservedFields)) {
+      const approved = await requestInAppConfirmation(
+        'Confirmar restauração do backup',
+        'A operação vai aplicar dados de backup sobre os dados atuais deste navegador. Antes disso será criado um snapshot local verificado. Deseja continuar?'
       );
       if (!approved) return false;
     }
@@ -636,6 +680,7 @@ export default function App() {
       },
       reason
     );
+    persistUserStoresAtomically(localStorage, data);
     await savePreservedFields(preservedFields);
     setCustomQuestions(data.customQuestions);
     setPerformanceMap(data.performanceMap);
@@ -1268,6 +1313,49 @@ export default function App() {
         }
         onSaveExam={handleSaveNewExam}
       />
+
+      {/* In-app Backup Restore Confirmation Dialog */}
+      {confirmDialog && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="backup-confirm-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-[1px]"
+        >
+          <div className="ui-card w-full max-w-md space-y-4 p-5 shadow-xl">
+            <h2 id="backup-confirm-dialog-title" className="text-base font-semibold text-[var(--text-primary)]">
+              {confirmDialog.title}
+            </h2>
+            <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
+              {confirmDialog.message}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="ui-btn-secondary"
+                onClick={() => {
+                  const resolver = confirmDialog.resolve;
+                  setConfirmDialog(null);
+                  resolver(false);
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="ui-btn-primary"
+                onClick={() => {
+                  const resolver = confirmDialog.resolve;
+                  setConfirmDialog(null);
+                  resolver(true);
+                }}
+              >
+                Confirmar restauração
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
