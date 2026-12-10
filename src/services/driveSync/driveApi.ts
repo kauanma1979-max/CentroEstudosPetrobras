@@ -1,6 +1,13 @@
-import { computeSha256Hex, validateAndSummarizeBackup } from './backupService';
+import {
+  AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+  buildRegularizedEmptyLegacyBackupJson,
+  computeSha256Hex,
+  validateAndSummarizeBackup,
+  verifyPreservedLegacyFields,
+} from './backupService';
 import { OFFICIAL_BACKUP_FILENAME } from './driveConfig';
 import type {
+  AuthorizedBackupRegularizationResult,
   BackupValidationResult,
   DriveBackupRenameCandidate,
   DriveBackupRenameResult,
@@ -8,6 +15,7 @@ import type {
 } from './types';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3/files';
+const DRIVE_UPLOAD_API_BASE = 'https://www.googleapis.com/upload/drive/v3/files';
 const METADATA_FIELDS = 'id,name,mimeType,size,modifiedTime,md5Checksum,trashed';
 
 export type DriveApiErrorCode =
@@ -20,6 +28,7 @@ export type DriveApiErrorCode =
   | 'INVALID_JSON'
   | 'ALREADY_OFFICIAL_NAME'
   | 'RENAME_VERIFICATION_FAILED'
+  | 'UNAUTHORIZED_FILE_ID'
   | 'INTEGRITY_MISMATCH'
   | 'NETWORK_ERROR'
   | 'HTTP_ERROR';
@@ -566,3 +575,262 @@ export async function executeSafeBackupRenameAndVerify(
     afterValidation,
   };
 }
+
+/**
+ * Atualiza exclusivamente o conteúdo do arquivo existente no Google Drive via PATCH ?uploadType=media,
+ * mantendo o mesmo File ID, nome e permissões sem criar novo arquivo.
+ */
+export async function updateDriveFileContentOnly(
+  fileId: string,
+  rawJsonText: string,
+  accessToken: string,
+  options?: {
+    fetchImpl?: FetchLike;
+  }
+): Promise<DriveRemoteFileMetadata> {
+  const cleanFileId = fileId.trim();
+  if (!cleanFileId) {
+    throw new DriveApiError('NOT_FOUND', 'File ID inválido ou ausente.');
+  }
+
+  const fetchImpl = options?.fetchImpl ?? (fetch as unknown as FetchLike);
+  const fields = encodeURIComponent(METADATA_FIELDS);
+  const url = `${DRIVE_UPLOAD_API_BASE}/${encodeURIComponent(cleanFileId)}?uploadType=media&fields=${fields}`;
+
+  const response = await performAuthorizedRequest(url, accessToken, fetchImpl, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json; charset=UTF-8',
+    },
+    body: rawJsonText,
+  });
+
+  let rawMeta: Partial<DriveRemoteFileMetadata>;
+  try {
+    rawMeta = (await response.json()) as Partial<DriveRemoteFileMetadata>;
+  } catch {
+    throw new DriveApiError(
+      'RENAME_VERIFICATION_FAILED',
+      'A API do Google Drive retornou metadados inválidos após a atualização de conteúdo.'
+    );
+  }
+
+  return normalizeDriveMetadata(rawMeta);
+}
+
+/**
+ * Executa a regularização estrutural autorizada exclusivamente para o arquivo vazio legado
+ * CENTRAL_DE_PROVAS_BACKUP.json (File ID 1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK), com pré-leitura,
+ * cópia temporária em memória, validação prévia, gravação via PATCH ?uploadType=media e revalidação pós-gravação.
+ */
+export async function executeAuthorizedEmptyLegacyRegularization(options: {
+  fileId: string;
+  expectedFileName?: string;
+  expectedOriginalRawSha256?: string;
+  accessToken: string;
+  fetchImpl?: FetchLike;
+}): Promise<AuthorizedBackupRegularizationResult> {
+  const fetchImpl = options.fetchImpl ?? (fetch as unknown as FetchLike);
+  const cleanFileId = options.fileId.trim();
+  const expectedFileName = options.expectedFileName ?? OFFICIAL_BACKUP_FILENAME;
+
+  if (cleanFileId !== AUTHORIZED_EMPTY_LEGACY_FILE_ID) {
+    throw new DriveApiError(
+      'UNAUTHORIZED_FILE_ID',
+      `Operação bloqueada: somente o File ID autorizado (${AUTHORIZED_EMPTY_LEGACY_FILE_ID}) pode ser regularizado nesta etapa (recebido: "${cleanFileId}").`
+    );
+  }
+  if (expectedFileName !== OFFICIAL_BACKUP_FILENAME) {
+    throw new DriveApiError(
+      'INVALID_FILENAME',
+      `Operação bloqueada: o nome esperado deve ser "${OFFICIAL_BACKUP_FILENAME}".`
+    );
+  }
+
+  // 1 & 2. Releitura ao vivo do Drive + confirmação do File ID e nome autorizados
+  const beforeRemote = await readOfficialBackupFromDrive(
+    cleanFileId,
+    options.accessToken,
+    { expectedFileName: OFFICIAL_BACKUP_FILENAME, fetchImpl }
+  );
+
+  if (beforeRemote.metadata.id !== cleanFileId) {
+    throw new DriveApiError(
+      'UNAUTHORIZED_FILE_ID',
+      `File ID retornado pelo Drive ("${beforeRemote.metadata.id}") diverge do autorizado ("${cleanFileId}").`
+    );
+  }
+
+  // 3. Cópia temporária em memória do conteúdo original para recuperação em caso de falha
+  const inMemoryOriginalBackupText = beforeRemote.rawText;
+  const beforeRawSha256 = await computeSha256Hex(inMemoryOriginalBackupText);
+
+  // 4. Se houver hash da auditoria anterior, confirma que o arquivo não mudou no Drive
+  if (
+    options.expectedOriginalRawSha256 &&
+    options.expectedOriginalRawSha256.trim().toLowerCase() !==
+      beforeRawSha256.toLowerCase()
+  ) {
+    throw new DriveApiError(
+      'INTEGRITY_MISMATCH',
+      'O conteúdo do arquivo no Google Drive mudou desde a última auditoria. Operação interrompida sem gravar alterações.'
+    );
+  }
+
+  // 5. Adequação estrutural + confirmação de 0 registros + SHA-256 canônico + pré-validação oficial
+  const built = await buildRegularizedEmptyLegacyBackupJson({
+    rawText: inMemoryOriginalBackupText,
+    parsedJson: beforeRemote.parsedJson,
+    fileId: cleanFileId,
+    fileName: OFFICIAL_BACKUP_FILENAME,
+  });
+
+  const expectedMigratedSha256 = await computeSha256Hex(built.migratedRawText);
+
+  // 6. Gravação de conteúdo no mesmo File ID via PATCH ?uploadType=media
+  await updateDriveFileContentOnly(
+    cleanFileId,
+    built.migratedRawText,
+    options.accessToken,
+    { fetchImpl }
+  );
+
+  // 7. Teste final: releitura independente via GET e validação completa
+  const afterRemote = await readOfficialBackupFromDrive(
+    cleanFileId,
+    options.accessToken,
+    { expectedFileName: OFFICIAL_BACKUP_FILENAME, fetchImpl }
+  );
+
+  if (afterRemote.metadata.id !== cleanFileId) {
+    throw new DriveApiError(
+      'RENAME_VERIFICATION_FAILED',
+      `Divergência após gravação: File ID esperado "${cleanFileId}", obtido "${afterRemote.metadata.id}".`
+    );
+  }
+  if (afterRemote.metadata.name !== OFFICIAL_BACKUP_FILENAME) {
+    throw new DriveApiError(
+      'INVALID_FILENAME',
+      `Divergência após gravação: nome esperado "${OFFICIAL_BACKUP_FILENAME}", obtido "${afterRemote.metadata.name}".`
+    );
+  }
+
+  const afterRawSha256 = await computeSha256Hex(afterRemote.rawText);
+  const afterByteLength = new TextEncoder().encode(afterRemote.rawText).byteLength;
+  if (
+    afterRawSha256 !== expectedMigratedSha256 ||
+    afterByteLength !== built.migratedByteLength
+  ) {
+    throw new DriveApiError(
+      'INTEGRITY_MISMATCH',
+      `Divergência entre o conteúdo gravado e o relido do Drive (tamanho esperado ${built.migratedByteLength} B, obtido ${afterByteLength} B). Cópia original mantida em memória.`
+    );
+  }
+
+  const afterValidation = await validateAndSummarizeBackup({
+    fileId: afterRemote.metadata.id,
+    fileName: afterRemote.metadata.name,
+    rawJsonText: afterRemote.rawText,
+    expectedFileName: OFFICIAL_BACKUP_FILENAME,
+  });
+
+  if (
+    !afterValidation.valid ||
+    afterValidation.sha256Status !== 'verified' ||
+    afterValidation.computedSha256 !== built.computedDataSha256
+  ) {
+    throw new DriveApiError(
+      'INTEGRITY_MISMATCH',
+      'Falha na validação SHA-256 ou estrutural após releitura do Drive.'
+    );
+  }
+
+  if (afterValidation.summary.totalItemsCount !== 0) {
+    throw new DriveApiError(
+      'INTEGRITY_MISMATCH',
+      `Divergência após gravação: esperado 0 registro(s) de evolução, obtido ${afterValidation.summary.totalItemsCount}.`
+    );
+  }
+
+  const legacyFieldsPreserved = verifyPreservedLegacyFields(
+    beforeRemote.parsedJson,
+    afterRemote.parsedJson
+  );
+  if (!legacyFieldsPreserved) {
+    throw new DriveApiError(
+      'INTEGRITY_MISMATCH',
+      'Os campos legados (schema, version, exportedAt, counts) não conferem após releitura do Drive.'
+    );
+  }
+
+  const completedAt = new Date().toISOString();
+  const reportRows: Array<{ check: string; result: string }> = [
+    {
+      check: 'Arquivo atualizado',
+      result: `SIM (${afterByteLength} bytes via PATCH ?uploadType=media)`,
+    },
+    {
+      check: 'File ID preservado',
+      result: `SIM (${afterRemote.metadata.id})`,
+    },
+    {
+      check: 'Nome preservado',
+      result: `SIM (${afterRemote.metadata.name})`,
+    },
+    {
+      check: 'Schema oficial validado',
+      result: `SIM (app="${afterValidation.envelope.app}", schemaVersion=${afterValidation.envelope.schemaVersion})`,
+    },
+    {
+      check: 'Sete estruturas presentes',
+      result: 'SIM (7/7: customQuestions, performanceMap, studentAttempts, reasoningOverrides, studiesMap, simuladoAttempts, cesgranrio14StudyMap)',
+    },
+    {
+      check: 'Registros de evolução',
+      result: `0 registro(s) — todas as 7 estruturas vazias preservadas`,
+    },
+    {
+      check: 'SHA-256 validado',
+      result: `SIM (${afterValidation.computedSha256})`,
+    },
+    {
+      check: 'Dados legados preservados',
+      result: 'SIM (schema, version, exportedAt, counts e data existentes intactos)',
+    },
+    {
+      check: 'localStorage alterado',
+      result: 'NÃO',
+    },
+    {
+      check: 'Sincronização automática ativada',
+      result: 'NÃO',
+    },
+  ];
+
+  const markdownReport = [
+    '| Verificação | Resultado |',
+    '|---|---|',
+    ...reportRows.map((row) => `| ${row.check} | ${row.result} |`),
+  ].join('\n');
+
+  return {
+    fileId: afterRemote.metadata.id,
+    fileName: afterRemote.metadata.name,
+    completedAt,
+    beforeRawText: inMemoryOriginalBackupText,
+    beforeRawSha256,
+    beforeMetadata: beforeRemote.metadata,
+    afterRawText: afterRemote.rawText,
+    afterRawSha256,
+    afterMetadata: afterRemote.metadata,
+    afterValidation,
+    legacyFieldsPreserved,
+    allSevenStructuresPresent: true,
+    totalEvolutionRecordsAfter: afterValidation.summary.totalItemsCount,
+    localStorageAltered: false,
+    autoSyncEnabled: false,
+    reportRows,
+    markdownReport,
+  };
+}
+

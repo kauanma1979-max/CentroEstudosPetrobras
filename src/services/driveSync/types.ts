@@ -264,4 +264,25 @@ export interface LocalVsDriveAuditReport {
   plainTextReport: string;
 }
 
+export interface AuthorizedBackupRegularizationResult {
+  fileId: string;
+  fileName: string;
+  completedAt: string;
+  beforeRawText: string;
+  beforeRawSha256: string;
+  beforeMetadata: DriveRemoteFileMetadata;
+  afterRawText: string;
+  afterRawSha256: string;
+  afterMetadata: DriveRemoteFileMetadata;
+  afterValidation: BackupValidationResult;
+  legacyFieldsPreserved: boolean;
+  allSevenStructuresPresent: boolean;
+  totalEvolutionRecordsAfter: number;
+  localStorageAltered: false;
+  autoSyncEnabled: false;
+  reportRows: Array<{ check: string; result: string }>;
+  markdownReport: string;
+}
+
+
 

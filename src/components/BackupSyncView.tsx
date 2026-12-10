@@ -40,11 +40,13 @@ import {
 } from '../services/driveSync/googlePicker';
 import {
   DriveApiError,
+  executeAuthorizedEmptyLegacyRegularization,
   executeSafeBackupRenameAndVerify,
   inspectBackupCandidateForRename,
   readOfficialBackupFromDrive,
 } from '../services/driveSync/driveApi';
 import {
+  AUTHORIZED_EMPTY_LEGACY_FILE_ID,
   BackupValidationError,
   auditLocalVsDriveBackup,
   diagnoseIncompatibleBackup,
@@ -52,6 +54,7 @@ import {
   validateAndSummarizeBackup,
 } from '../services/driveSync/backupService';
 import type {
+  AuthorizedBackupRegularizationResult,
   BackupCompatibilityDiagnostic,
   BackupValidationResult,
   DriveBackupRenameCandidate,
@@ -192,9 +195,13 @@ function BackupSyncViewContent() {
   const [comparativeAudit, setComparativeAudit] =
     useState<LocalVsDriveAuditReport | null>(null);
   const [comparativeAuditCopied, setComparativeAuditCopied] = useState(false);
+  const [regularizationResult, setRegularizationResult] =
+    useState<AuthorizedBackupRegularizationResult | null>(null);
+  const [regularizationReportCopied, setRegularizationReportCopied] =
+    useState(false);
 
   const [busyAction, setBusyAction] = useState<
-    'auth' | 'picker' | 'read' | 'legacy-inspect' | 'rename' | null
+    'auth' | 'picker' | 'read' | 'regularize' | 'legacy-inspect' | 'rename' | null
   >(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'info';
@@ -312,6 +319,34 @@ function BackupSyncViewContent() {
     window.setTimeout(() => setComparativeAuditCopied(false), 2500);
   };
 
+  const handleCopyRegularizationReport = async () => {
+    if (!regularizationResult?.markdownReport) return;
+    try {
+      await navigator.clipboard.writeText(regularizationResult.markdownReport);
+      setRegularizationReportCopied(true);
+    } catch {
+      try {
+        const el = document.createElement('textarea');
+        el.value = regularizationResult.markdownReport;
+        el.setAttribute('readonly', '');
+        el.style.position = 'absolute';
+        el.style.left = '-9999px';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+        setRegularizationReportCopied(true);
+      } catch {
+        setFeedback({
+          type: 'error',
+          message:
+            'Não foi possível copiar a tabela do relatório automaticamente.',
+        });
+      }
+    }
+    window.setTimeout(() => setRegularizationReportCopied(false), 2500);
+  };
+
   useEffect(() => {
     return () => {
       cleanupPickerOverlay();
@@ -400,6 +435,7 @@ function BackupSyncViewContent() {
       setRemoteMeta(null);
       setValidationResult(null);
       setCompatibilityDiagnostic(null);
+      setRegularizationResult(null);
       setPickerDiagnostic(null);
       setFeedback({
         type: 'success',
@@ -452,6 +488,7 @@ function BackupSyncViewContent() {
     setValidationResult(null);
     setCompatibilityDiagnostic(null);
     setComparativeAudit(null);
+    setRegularizationResult(null);
     setFeedback({
       type: 'info',
       message:
@@ -542,6 +579,73 @@ function BackupSyncViewContent() {
           err instanceof Error
             ? err.message
             : 'Falha ao ler e validar o arquivo de backup no Google Drive.',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleExecuteAuthorizedRegularization = async () => {
+    const token = getActiveAccessToken();
+    if (!token) {
+      setAuthState(getAuthStateSnapshot());
+      setFeedback({
+        type: 'error',
+        message:
+          'Token de acesso ausente ou expirado. Conecte sua conta Google antes de regularizar o arquivo.',
+      });
+      return;
+    }
+
+    if (
+      !linkedFile?.fileId ||
+      linkedFile.fileId !== AUTHORIZED_EMPTY_LEGACY_FILE_ID
+    ) {
+      setFeedback({
+        type: 'error',
+        message: `Esta operação é restrita ao arquivo autorizado (${AUTHORIZED_EMPTY_LEGACY_FILE_ID}).`,
+      });
+      return;
+    }
+
+    setBusyAction('regularize');
+    setFeedback(null);
+    try {
+      const result = await executeAuthorizedEmptyLegacyRegularization({
+        fileId: linkedFile.fileId,
+        expectedFileName: linkedFile.fileName,
+        expectedOriginalRawSha256: compatibilityDiagnostic?.rawSha256,
+        accessToken: token,
+      });
+
+      setRegularizationResult(result);
+      setRemoteMeta(result.afterMetadata);
+      setValidationResult(result.afterValidation);
+      setCompatibilityDiagnostic(null);
+      setComparativeAudit(
+        auditLocalVsDriveBackup({
+          fileId: result.afterMetadata.id,
+          fileName: result.afterMetadata.name,
+          remoteModifiedTime: result.afterMetadata.modifiedTime,
+          remoteRawText: result.afterRawText,
+          remoteParsedJson: JSON.parse(result.afterRawText),
+        })
+      );
+      setFeedback({
+        type: 'success',
+        message: `Arquivo "${result.fileName}" (${result.fileId}) regularizado, gravado via PATCH ?uploadType=media e revalidado com SHA-256 sem alterar o localStorage.`,
+      });
+    } catch (err) {
+      if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
+        setAuthState(getAuthStateSnapshot());
+      }
+      setRegularizationResult(null);
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao regularizar ou validar o arquivo no Google Drive. Nenhuma alteração definitiva foi confirmada.',
       });
     } finally {
       setBusyAction(null);
@@ -1112,13 +1216,55 @@ function BackupSyncViewContent() {
         </div>
 
         {!validationResult && !compatibilityDiagnostic ? (
-          <div className="py-8 text-center text-sm text-[var(--text-muted)]">
-            Conecte sua conta Google, selecione{' '}
-            <span className="font-mono text-[var(--text-secondary)]">
-              {OFFICIAL_BACKUP_FILENAME}
-            </span>{' '}
-            e clique em <strong className="text-[var(--text-primary)]">Ler e validar backup</strong>{' '}
-            para inspecionar o conteúdo e validar as sete estruturas.
+          <div className="space-y-4 py-8 text-center text-sm text-[var(--text-muted)]">
+            <p>
+              Conecte sua conta Google, selecione{' '}
+              <span className="font-mono text-[var(--text-secondary)]">
+                {OFFICIAL_BACKUP_FILENAME}
+              </span>{' '}
+              e clique em{' '}
+              <strong className="text-[var(--text-primary)]">
+                Ler e validar backup
+              </strong>{' '}
+              para inspecionar o conteúdo e validar as sete estruturas.
+            </p>
+            {linkedFile?.fileId === AUTHORIZED_EMPTY_LEGACY_FILE_ID && (
+              <div className="mx-auto max-w-2xl rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-4 text-left text-xs">
+                <div className="font-semibold text-[var(--status-info)]">
+                  Regularização estrutural autorizada — {OFFICIAL_BACKUP_FILENAME}
+                </div>
+                <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
+                  Este botão executa a sequência segura completa exclusivamente no
+                  File ID{' '}
+                  <span className="font-mono font-semibold text-[var(--text-primary)]">
+                    {AUTHORIZED_EMPTY_LEGACY_FILE_ID}
+                  </span>
+                  : releitura ao vivo do Drive, confirmação de 0 registros, preservação
+                  de <span className="font-mono">schema</span>,{' '}
+                  <span className="font-mono">version</span>,{' '}
+                  <span className="font-mono">exportedAt</span> e{' '}
+                  <span className="font-mono">counts</span>, adição do envelope v1 e
+                  revalidação SHA-256 pós-gravação (sem alterar o localStorage).
+                </p>
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    onClick={() => void handleExecuteAuthorizedRegularization()}
+                    disabled={!authState.connected || busyAction !== null}
+                    className="ui-btn-primary"
+                  >
+                    {busyAction === 'regularize' ? (
+                      <RefreshCw className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-4 w-4" />
+                    )}
+                    <span>
+                      Executar regularização estrutural no Drive (arquivo vazio)
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ) : !validationResult && compatibilityDiagnostic ? (
           <div className="mt-5 space-y-5">
@@ -1392,6 +1538,47 @@ function BackupSyncViewContent() {
                 </div>
               </div>
             </div>
+
+            {linkedFile?.fileId === AUTHORIZED_EMPTY_LEGACY_FILE_ID && (
+              <div className="rounded-xl border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <h3 className="font-semibold text-[var(--status-info)]">
+                      Regularização estrutural autorizada — {OFFICIAL_BACKUP_FILENAME}
+                    </h3>
+                    <p className="text-[var(--text-secondary)]">
+                      Atualiza somente este arquivo ({AUTHORIZED_EMPTY_LEGACY_FILE_ID})
+                      para <span className="font-mono">app: &quot;central-de-provas&quot;</span>,{' '}
+                      <span className="font-mono">schemaVersion: 1</span>,{' '}
+                      <span className="font-mono">revision: 1</span>,{' '}
+                      <span className="font-mono">installationId: &quot;legacy-import&quot;</span>,{' '}
+                      <span className="font-mono">studiesMap</span> preservado e coleções
+                      ausentes (<span className="font-mono">simuladoAttempts</span>,{' '}
+                      <span className="font-mono">cesgranrio14StudyMap</span>) vazias com
+                      SHA-256 oficial, sem alterar o localStorage.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleExecuteAuthorizedRegularization()}
+                    disabled={
+                      !authState.connected ||
+                      compatibilityDiagnostic.totalRecognizedRecords !== 0 ||
+                      busyAction !== null
+                    }
+                    className="ui-btn-primary shrink-0"
+                  >
+                    {busyAction === 'regularize' ? (
+                      <RefreshCw className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-4 w-4" />
+                    )}
+                    <span>Executar regularização autorizada no Drive</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ) : validationResult ? (
           <div className="mt-5 space-y-6">
@@ -1482,6 +1669,70 @@ function BackupSyncViewContent() {
                 </tbody>
               </table>
             </div>
+
+            {regularizationResult && (
+              <div className="rounded-xl border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-4 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--status-success-border)] pb-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[var(--status-success)]">
+                      Relatório obrigatório — Regularização concluída e revalidada
+                    </h3>
+                    <p className="mt-0.5 text-[var(--text-secondary)]">
+                      Arquivo{' '}
+                      <span className="font-mono font-semibold">
+                        {regularizationResult.fileName}
+                      </span>{' '}
+                      (ID{' '}
+                      <span className="font-mono">
+                        {regularizationResult.fileId}
+                      </span>
+                      ) atualizado e verificado via GET em{' '}
+                      {formatDateTime(regularizationResult.completedAt)}.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyRegularizationReport()}
+                    className="ui-btn-secondary shrink-0"
+                  >
+                    {regularizationReportCopied ? (
+                      <Check className="h-4 w-4 text-[var(--status-success)]" />
+                    ) : (
+                      <Copy className="h-4 w-4" />
+                    )}
+                    <span>
+                      {regularizationReportCopied
+                        ? 'Tabela copiada'
+                        : 'Copiar tabela do relatório'}
+                    </span>
+                  </button>
+                </div>
+
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[var(--status-success-border)] text-[var(--text-muted)]">
+                        <th className="py-2 pr-4 font-semibold">Verificação</th>
+                        <th className="py-2 font-semibold">Resultado</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--status-success-border)]/50">
+                      {regularizationResult.reportRows.map((row) => (
+                        <tr key={row.check}>
+                          <td className="py-2 pr-4 font-medium text-[var(--text-primary)]">
+                            {row.check}
+                          </td>
+                          <td className="py-2 break-all font-mono text-[var(--text-primary)]">
+                            {row.result}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         ) : null}
       </section>

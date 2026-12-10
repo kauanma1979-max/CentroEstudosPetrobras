@@ -28,14 +28,17 @@ import {
 } from './googlePicker';
 import {
   DriveApiError,
+  executeAuthorizedEmptyLegacyRegularization,
   executeSafeBackupRenameAndVerify,
   inspectBackupCandidateForRename,
   readOfficialBackupFromDrive,
   type FetchLike,
 } from './driveApi';
 import {
+  AUTHORIZED_EMPTY_LEGACY_FILE_ID,
   BackupValidationError,
   auditLocalVsDriveBackup,
+  buildRegularizedEmptyLegacyBackupJson,
   canonicalJsonStringify,
   computeBackupDataSha256,
   diagnoseIncompatibleBackup,
@@ -1000,6 +1003,226 @@ test('auditLocalVsDriveBackup compares populated localStorage against empty lega
   assert.equal(byKeyB.studentAttempts?.hasLocalOnlyData, true);
   assert.equal(byKeyB.studentAttempts?.localOnlyCount, 1);
 });
+
+test('buildRegularizedEmptyLegacyBackupJson rejects non-empty legacy backups and preserves schema, counts, and studiesMap', async () => {
+  const nonEmptyLegacy = {
+    schema: 'central-inteligencia-provas-backup',
+    version: 1,
+    exportedAt: '2026-12-09T20:00:00.000Z',
+    counts: {
+      customQuestions: 0,
+      performanceEntries: 1,
+      studentAttempts: 0,
+      reasoningOverrides: 0,
+      distractorStudies: 0,
+    },
+    data: {
+      customQuestions: [],
+      performanceMap: {
+        'ANSA 2026::96': {
+          status: 'acerto',
+          minhaResposta: 'CERTO',
+          gabarito: 'CERTO',
+          updatedAt: '2026-12-09T20:00:00.000Z',
+        },
+      },
+      studentAttempts: [],
+      reasoningOverrides: {},
+      studiesMap: {},
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      buildRegularizedEmptyLegacyBackupJson({
+        rawText: JSON.stringify(nonEmptyLegacy),
+        parsedJson: nonEmptyLegacy,
+      }),
+    (err: unknown) =>
+      err instanceof BackupValidationError &&
+      err.code === 'MISSING_DATA_STRUCTURE'
+  );
+
+  const emptyLegacy = {
+    schema: 'central-inteligencia-provas-backup',
+    version: 1,
+    exportedAt: '2026-12-09T20:00:00.000Z',
+    counts: {
+      customQuestions: 0,
+      performanceEntries: 0,
+      studentAttempts: 0,
+      reasoningOverrides: 0,
+      distractorStudies: 0,
+    },
+    extraRootTag: 'keep-me',
+    data: {
+      customQuestions: [],
+      performanceMap: {},
+      studentAttempts: [],
+      reasoningOverrides: {},
+      studiesMap: {},
+      extraDataTag: 'keep-data-me',
+    },
+  };
+
+  const built = await buildRegularizedEmptyLegacyBackupJson({
+    rawText: JSON.stringify(emptyLegacy),
+    parsedJson: emptyLegacy,
+  });
+
+  assert.equal(built.legacyFieldsPreserved, true);
+  assert.equal(built.migratedObject.app, 'central-de-provas');
+  assert.equal(built.migratedObject.schemaVersion, 1);
+  assert.equal(built.migratedObject.revision, 1);
+  assert.equal(built.migratedObject.updatedAt, '2026-12-09T20:00:00.000Z');
+  assert.equal(built.migratedObject.installationId, 'legacy-import');
+  assert.equal(built.migratedObject.schema, 'central-inteligencia-provas-backup');
+  assert.equal(built.migratedObject.version, 1);
+  assert.equal(built.migratedObject.extraRootTag, 'keep-me');
+
+  const migratedData = built.migratedObject.data as Record<string, unknown>;
+  assert.deepEqual(migratedData.customQuestions, []);
+  assert.deepEqual(migratedData.performanceMap, {});
+  assert.deepEqual(migratedData.studentAttempts, []);
+  assert.deepEqual(migratedData.reasoningOverrides, {});
+  assert.deepEqual(migratedData.studiesMap, {});
+  assert.deepEqual(migratedData.simuladoAttempts, []);
+  assert.deepEqual(migratedData.cesgranrio14StudyMap, {});
+  assert.equal(migratedData.extraDataTag, 'keep-data-me');
+  assert.equal(built.preValidation.valid, true);
+  assert.equal(built.preValidation.sha256Status, 'verified');
+  assert.equal(built.preValidation.summary.totalItemsCount, 0);
+});
+
+test('executeAuthorizedEmptyLegacyRegularization executes safe GET -> PATCH ?uploadType=media -> GET flow and rejects unauthorized/mutated files', async () => {
+  const originalLegacy = {
+    schema: 'central-inteligencia-provas-backup',
+    version: 1,
+    exportedAt: '2026-12-09T20:00:00.000Z',
+    counts: {
+      customQuestions: 0,
+      performanceEntries: 0,
+      studentAttempts: 0,
+      reasoningOverrides: 0,
+      distractorStudies: 0,
+    },
+    data: {
+      customQuestions: [],
+      performanceMap: {},
+      studentAttempts: [],
+      reasoningOverrides: {},
+      studiesMap: {},
+    },
+  };
+
+  let remoteRaw = JSON.stringify(originalLegacy, null, 2);
+  const calls: Array<{ method: string; url: string }> = [];
+
+  const mockFetch: FetchLike = async (url, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    calls.push({ method, url });
+
+    if (method === 'PATCH') {
+      assert.ok(url.includes('/upload/drive/v3/files/1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK'));
+      assert.ok(url.includes('uploadType=media'));
+      remoteRaw = String(init?.body ?? '');
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({
+          id: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+          name: OFFICIAL_BACKUP_FILENAME,
+          mimeType: 'application/json',
+          size: String(new TextEncoder().encode(remoteRaw).byteLength),
+          modifiedTime: '2026-12-10T11:15:00.000Z',
+          trashed: false,
+        }),
+        text: async () => remoteRaw,
+      };
+    }
+
+    if (url.includes('alt=media')) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => JSON.parse(remoteRaw),
+        text: async () => remoteRaw,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => ({
+        id: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+        name: OFFICIAL_BACKUP_FILENAME,
+        mimeType: 'application/json',
+        size: String(new TextEncoder().encode(remoteRaw).byteLength),
+        modifiedTime: '2026-12-10T11:10:00.000Z',
+        trashed: false,
+      }),
+      text: async () => '',
+    };
+  };
+
+  // Unauthorized File ID is blocked immediately without any HTTP call
+  await assert.rejects(
+    () =>
+      executeAuthorizedEmptyLegacyRegularization({
+        fileId: 'other-file-id',
+        accessToken: 'token-abc',
+        fetchImpl: mockFetch,
+      }),
+    (err: unknown) =>
+      err instanceof DriveApiError && err.code === 'UNAUTHORIZED_FILE_ID'
+  );
+  assert.equal(calls.length, 0);
+
+  // Changed file since audit is aborted before PATCH
+  await assert.rejects(
+    () =>
+      executeAuthorizedEmptyLegacyRegularization({
+        fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+        expectedOriginalRawSha256: '0000000000000000',
+        accessToken: 'token-abc',
+        fetchImpl: mockFetch,
+      }),
+    (err: unknown) =>
+      err instanceof DriveApiError && err.code === 'INTEGRITY_MISMATCH'
+  );
+  assert.equal(calls.some((c) => c.method === 'PATCH'), false);
+
+  // Authorized execution runs GET, GET -> PATCH ?uploadType=media -> GET, GET
+  calls.length = 0;
+  const res = await executeAuthorizedEmptyLegacyRegularization({
+    fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+    accessToken: 'token-abc',
+    fetchImpl: mockFetch,
+  });
+
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['GET', 'GET', 'PATCH', 'GET', 'GET']
+  );
+  assert.equal(res.fileId, AUTHORIZED_EMPTY_LEGACY_FILE_ID);
+  assert.equal(res.fileName, OFFICIAL_BACKUP_FILENAME);
+  assert.equal(res.afterValidation.valid, true);
+  assert.equal(res.afterValidation.sha256Status, 'verified');
+  assert.equal(res.allSevenStructuresPresent, true);
+  assert.equal(res.totalEvolutionRecordsAfter, 0);
+  assert.equal(res.legacyFieldsPreserved, true);
+  assert.equal(res.localStorageAltered, false);
+  assert.equal(res.autoSyncEnabled, false);
+  assert.equal(res.reportRows.length, 10);
+  assert.ok(res.markdownReport.includes('| localStorage alterado | NÃO |'));
+  assert.ok(
+    res.markdownReport.includes('| Sincronização automática ativada | NÃO |')
+  );
+});
+
 
 
 

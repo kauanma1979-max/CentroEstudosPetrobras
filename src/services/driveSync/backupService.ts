@@ -1289,3 +1289,251 @@ export function auditLocalVsDriveBackup(input: {
   };
 }
 
+export const AUTHORIZED_EMPTY_LEGACY_FILE_ID = '1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK';
+
+const LEGACY_PRESERVED_ROOT_KEYS = ['schema', 'version', 'exportedAt', 'counts'] as const;
+
+export function verifyPreservedLegacyFields(
+  beforeRoot: unknown,
+  afterRoot: unknown
+): boolean {
+  if (!isPlainObject(beforeRoot) || !isPlainObject(afterRoot)) return false;
+
+  for (const key of LEGACY_PRESERVED_ROOT_KEYS) {
+    if (key in beforeRoot) {
+      if (!(key in afterRoot)) return false;
+      if (
+        canonicalJsonStringify(beforeRoot[key]) !==
+        canonicalJsonStringify(afterRoot[key])
+      ) {
+        return false;
+      }
+    }
+  }
+
+  // Preserva também quaisquer campos extras desconhecidos na raiz e em data
+  for (const [k, v] of Object.entries(beforeRoot)) {
+    if (
+      k === 'app' ||
+      k === 'schemaVersion' ||
+      k === 'revision' ||
+      k === 'updatedAt' ||
+      k === 'installationId' ||
+      k === 'sha256' ||
+      k === 'data'
+    ) {
+      continue;
+    }
+    if (
+      !(k in afterRoot) ||
+      canonicalJsonStringify(v) !== canonicalJsonStringify(afterRoot[k])
+    ) {
+      return false;
+    }
+  }
+
+  const beforeData = isPlainObject(beforeRoot.data) ? beforeRoot.data : null;
+  const afterData = isPlainObject(afterRoot.data) ? afterRoot.data : null;
+  if (!beforeData || !afterData) return false;
+
+  for (const [dk, dv] of Object.entries(beforeData)) {
+    if (
+      !(dk in afterData) ||
+      canonicalJsonStringify(dv) !== canonicalJsonStringify(afterData[dk])
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Constrói e valida o JSON regularizado a partir do backup legado vazio já auditado,
+ * preservando integralmente schema, version, exportedAt, counts e campos existentes em data.
+ */
+export async function buildRegularizedEmptyLegacyBackupJson(input: {
+  rawText: string;
+  parsedJson?: unknown;
+  fileId?: string;
+  fileName?: string;
+  nowIso?: string;
+}): Promise<{
+  migratedObject: Record<string, unknown>;
+  migratedRawText: string;
+  migratedByteLength: number;
+  computedDataSha256: string;
+  preValidation: BackupValidationResult;
+  legacyFieldsPreserved: boolean;
+}> {
+  const fileId = input.fileId ?? AUTHORIZED_EMPTY_LEGACY_FILE_ID;
+  const fileName = input.fileName ?? OFFICIAL_BACKUP_FILENAME;
+
+  let root: unknown = input.parsedJson;
+  if (root === undefined) {
+    try {
+      root = JSON.parse(input.rawText);
+    } catch {
+      throw new BackupValidationError(
+        'INVALID_JSON',
+        'O arquivo remoto não contém um JSON válido.'
+      );
+    }
+  }
+
+  if (!isPlainObject(root)) {
+    throw new BackupValidationError(
+      'INVALID_ENVELOPE',
+      'A raiz do JSON legado deve ser um objeto estruturado.'
+    );
+  }
+
+  if (!isPlainObject(root.data)) {
+    throw new BackupValidationError(
+      'MISSING_DATA_STRUCTURE',
+      'O bloco obrigatório "data" está ausente no arquivo legado.'
+    );
+  }
+
+  const isAlreadyOfficial =
+    root.app === EXPECTED_APP_ID &&
+    root.schemaVersion === EXPECTED_SCHEMA_VERSION &&
+    EXPECTED_STRUCTURE_SPECS.every((spec) => spec.key in (root.data as Record<string, unknown>));
+
+  if (isAlreadyOfficial) {
+    throw new BackupValidationError(
+      'INVALID_ENVELOPE',
+      'O arquivo já está no formato oficial v1 com todas as 7 estruturas. Nenhuma regularização legada é necessária.'
+    );
+  }
+
+  const hasLegacyOrigin =
+    root.schema === 'central-inteligencia-provas-backup' ||
+    'version' in root ||
+    'exportedAt' in root ||
+    'counts' in root ||
+    root.app !== EXPECTED_APP_ID;
+
+  if (!hasLegacyOrigin) {
+    throw new BackupValidationError(
+      'INVALID_ENVELOPE',
+      'O arquivo não corresponde ao formato legado esperado para regularização.'
+    );
+  }
+
+  const beforeData = root.data;
+
+  // Confirma que todas as estruturas presentes são do tipo exato do contrato e estão vazias (0 registros)
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    if (!(spec.key in beforeData)) continue;
+    const val = beforeData[spec.key];
+    if (spec.expectedType === 'array') {
+      if (!Array.isArray(val)) {
+        throw new BackupValidationError(
+          'MISSING_DATA_STRUCTURE',
+          `A estrutura "${spec.key}" não é um array válido no arquivo original.`
+        );
+      }
+      if (val.length > 0) {
+        throw new BackupValidationError(
+          'MISSING_DATA_STRUCTURE',
+          `Operação interrompida: a estrutura "${spec.key}" possui ${val.length} registro(s). Esta regularização é restrita a arquivo legado vazio.`
+        );
+      }
+    } else {
+      if (!isPlainObject(val)) {
+        throw new BackupValidationError(
+          'MISSING_DATA_STRUCTURE',
+          `A estrutura "${spec.key}" não é um objeto válido no arquivo original.`
+        );
+      }
+      const keyCount = Object.keys(val).length;
+      if (keyCount > 0) {
+        throw new BackupValidationError(
+          'MISSING_DATA_STRUCTURE',
+          `Operação interrompida: a estrutura "${spec.key}" possui ${keyCount} registro(s). Esta regularização é restrita a arquivo legado vazio.`
+        );
+      }
+    }
+  }
+
+  // Preserva integralmente os campos existentes de data (incluindo studiesMap e quaisquer campos extras)
+  // e acrescenta apenas as coleções ausentes com seus tipos exatos do contrato.
+  const nextData: Record<string, unknown> = { ...beforeData };
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    if (!(spec.key in nextData)) {
+      nextData[spec.key] = spec.expectedType === 'array' ? [] : {};
+    }
+  }
+
+  const canonicalSevenPayload: BackupDataPayload = {
+    customQuestions: nextData.customQuestions as BackupDataPayload['customQuestions'],
+    performanceMap: nextData.performanceMap as BackupDataPayload['performanceMap'],
+    studentAttempts: nextData.studentAttempts as BackupDataPayload['studentAttempts'],
+    reasoningOverrides: nextData.reasoningOverrides as BackupDataPayload['reasoningOverrides'],
+    studiesMap: nextData.studiesMap as BackupDataPayload['studiesMap'],
+    simuladoAttempts: nextData.simuladoAttempts as BackupDataPayload['simuladoAttempts'],
+    cesgranrio14StudyMap: nextData.cesgranrio14StudyMap as BackupDataPayload['cesgranrio14StudyMap'],
+  };
+
+  const computedDataSha256 = await computeBackupDataSha256(canonicalSevenPayload);
+
+  const rawExportedAt =
+    typeof root.exportedAt === 'string' ? root.exportedAt.trim() : '';
+  const hasValidExportedAt =
+    Boolean(rawExportedAt) && !Number.isNaN(Date.parse(rawExportedAt));
+  const updatedAt = hasValidExportedAt
+    ? rawExportedAt
+    : input.nowIso ?? new Date().toISOString();
+
+  // Preserva integralmente os campos legados da raiz (schema, version, exportedAt, counts e extras)
+  const migratedObject: Record<string, unknown> = {
+    ...root,
+    app: EXPECTED_APP_ID,
+    schemaVersion: EXPECTED_SCHEMA_VERSION,
+    revision: 1,
+    updatedAt,
+    installationId: 'legacy-import',
+    sha256: computedDataSha256,
+    data: nextData,
+  };
+
+  const legacyFieldsPreserved = verifyPreservedLegacyFields(root, migratedObject);
+  if (!legacyFieldsPreserved) {
+    throw new BackupValidationError(
+      'INVALID_ENVELOPE',
+      'Falha na verificação de preservação dos campos legados antes da gravação.'
+    );
+  }
+
+  const migratedRawText = JSON.stringify(migratedObject, null, 2);
+  const migratedByteLength = new TextEncoder().encode(migratedRawText).byteLength;
+
+  const preValidation = await validateAndSummarizeBackup({
+    fileId,
+    fileName,
+    rawJsonText: migratedRawText,
+  });
+
+  if (
+    !preValidation.valid ||
+    preValidation.sha256Status !== 'verified' ||
+    preValidation.summary.totalItemsCount !== 0
+  ) {
+    throw new BackupValidationError(
+      'INVALID_ENVELOPE',
+      'A pré-validação oficial do JSON regularizado falhou antes da gravação.'
+    );
+  }
+
+  return {
+    migratedObject,
+    migratedRawText,
+    migratedByteLength,
+    computedDataSha256,
+    preValidation,
+    legacyFieldsPreserved,
+  };
+}
+
+
