@@ -10,6 +10,7 @@ import type { SimuladoAttemptRecord } from '../../types/simulado';
 import {
   EXPECTED_APP_ID,
   EXPECTED_SCHEMA_VERSION,
+  EXPECTED_STRUCTURE_SPECS,
   canonicalJsonStringify,
   computeBackupDataSha256,
   computeSha256Hex,
@@ -21,7 +22,9 @@ import type {
   BackupConflictDetail,
   BackupDataPayload,
   BackupReconciliationResult,
+  BackupStructureKey,
   BackupValidationResult,
+  RecoveryStructureDiffRow,
 } from './types';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -675,3 +678,156 @@ export async function reconcileBackupData(input: {
     explanation: `Reconciliação segura pronta sem perda de registros: ${addedFromLocalCount} exclusivo(s) local(is), ${addedFromRemoteCount} exclusivo(s) do Drive e ${updatedByTimestampCount} atualização(ões) resolvida(s) por timestamp/base.`,
   };
 }
+
+function countStructureItems(data: BackupDataPayload, key: BackupStructureKey): number {
+  const val = data[key];
+  if (Array.isArray(val)) return val.length;
+  if (isPlainObject(val)) return Object.keys(val).length;
+  return 0;
+}
+
+/**
+ * Monta o comparativo item a item das sete estruturas oficiais entre os dados
+ * locais e o backup remoto validado.
+ */
+export function buildRecoveryStructureDiffRows(
+  local: BackupDataPayload,
+  remote: BackupDataPayload
+): RecoveryStructureDiffRow[] {
+  const cleanLocal = sanitizeBackupDataForDrive(local);
+  const cleanRemote = sanitizeBackupDataForDrive(remote);
+  return EXPECTED_STRUCTURE_SPECS.map((spec) => {
+    const localCount = countStructureItems(cleanLocal, spec.key);
+    const remoteCount = countStructureItems(cleanRemote, spec.key);
+    return {
+      key: spec.key,
+      label: spec.label,
+      storageKey: spec.storageKey,
+      localCount,
+      remoteCount,
+      delta: remoteCount - localCount,
+      matches:
+        localCount === remoteCount &&
+        areCanonicallyEqual(cleanLocal[spec.key], cleanRemote[spec.key]),
+    };
+  });
+}
+
+export interface OfficialProgressStorageAdapter {
+  getItem: (key: string) => string | null;
+  setItem: (key: string, value: string) => void;
+  removeItem?: (key: string) => void;
+}
+
+export type RawOfficialStorageSnapshot = Record<string, string | null>;
+
+/**
+ * Captura uma cópia temporária em memória das sete chaves oficiais do localStorage
+ * (sem tocar em preferências de interface como exam_intel_sidebar_collapsed_v1).
+ */
+export function captureRawOfficialProgressStorage(
+  storage: OfficialProgressStorageAdapter
+): RawOfficialStorageSnapshot {
+  const snapshot: RawOfficialStorageSnapshot = {};
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    snapshot[spec.storageKey] = storage.getItem(spec.storageKey);
+  }
+  return snapshot;
+}
+
+/**
+ * Restaura o snapshot temporário em memória caso ocorra erro durante a gravação
+ * ou validação pós-recuperação no localStorage.
+ */
+export function restoreRawOfficialProgressStorage(
+  storage: OfficialProgressStorageAdapter,
+  snapshot: RawOfficialStorageSnapshot
+): void {
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    const previous = snapshot[spec.storageKey];
+    if (previous === null || previous === undefined) {
+      if (typeof storage.removeItem === 'function') {
+        storage.removeItem(spec.storageKey);
+      } else {
+        storage.setItem(
+          spec.storageKey,
+          spec.expectedType === 'array' ? '[]' : '{}'
+        );
+      }
+    } else {
+      storage.setItem(spec.storageKey, previous);
+    }
+  }
+}
+
+/**
+ * Grava exclusivamente as sete estruturas oficiais no localStorage.
+ */
+export function writeOfficialProgressToStorage(
+  storage: OfficialProgressStorageAdapter,
+  data: BackupDataPayload
+): void {
+  const clean = sanitizeBackupDataForDrive(data);
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    storage.setItem(spec.storageKey, JSON.stringify(clean[spec.key]));
+  }
+}
+
+/**
+ * Lê e valida diretamente as sete chaves oficiais no localStorage, retornando
+ * o payload consolidado e se todas as estruturas estão íntegras e bem tipadas.
+ */
+export function readAndValidateOfficialProgressFromStorage(
+  storage: OfficialProgressStorageAdapter,
+  options?: { requireAllKeysPresent?: boolean }
+): {
+  valid: boolean;
+  data: BackupDataPayload;
+  totalRecords: number;
+  errors: string[];
+} {
+  const rawResult: Record<string, unknown> = {};
+  const errors: string[] = [];
+
+  for (const spec of EXPECTED_STRUCTURE_SPECS) {
+    const raw = storage.getItem(spec.storageKey);
+    if (raw === null) {
+      if (options?.requireAllKeysPresent) {
+        errors.push(`Chave obrigatória ausente no localStorage: ${spec.storageKey}.`);
+      }
+      rawResult[spec.key] = spec.expectedType === 'array' ? [] : {};
+      continue;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      errors.push(`JSON inválido na chave local ${spec.storageKey}.`);
+      rawResult[spec.key] = spec.expectedType === 'array' ? [] : {};
+      continue;
+    }
+
+    if (spec.expectedType === 'array' && !Array.isArray(parsed)) {
+      errors.push(`Tipo inválido em ${spec.storageKey}: esperado array.`);
+      rawResult[spec.key] = [];
+      continue;
+    }
+    if (spec.expectedType === 'object' && !isPlainObject(parsed)) {
+      errors.push(`Tipo inválido em ${spec.storageKey}: esperado objeto.`);
+      rawResult[spec.key] = {};
+      continue;
+    }
+
+    rawResult[spec.key] = parsed;
+  }
+
+  const data = sanitizeBackupDataForDrive(rawResult as unknown as BackupDataPayload);
+  return {
+    valid: errors.length === 0,
+    data,
+    totalRecords: summarizeBackupData(data).totalItemsCount,
+    errors,
+  };
+}
+

@@ -362,16 +362,56 @@ export interface BackupReconciliationResult {
   explanation: string;
 }
 
+export interface RecoveryStructureDiffRow {
+  key: BackupStructureKey;
+  label: string;
+  storageKey: string;
+  localCount: number;
+  remoteCount: number;
+  delta: number;
+  matches: boolean;
+}
+
+export interface SafeRecoveryStepProgress {
+  id: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'error';
+  detail?: string;
+}
+
+export interface SafeRemoteRecoveryResult {
+  fileId: string;
+  fileName: string;
+  completedAt: string;
+  remoteRevision: number;
+  remoteModifiedTime: string | null;
+  remoteDataSha256: string;
+  localDataSha256After: string;
+  remoteRawSha256: string;
+  sha256Match: boolean;
+  totalsMatch: boolean;
+  totalLocalRecordsBefore: number;
+  totalLocalRecordsAfter: number;
+  totalRemoteRecords: number;
+  structureRows: RecoveryStructureDiffRow[];
+  patchExecuted: false;
+  postExecuted: false;
+  postRecoveryCheckCompleted: boolean;
+  steps: SafeRecoveryStepProgress[];
+}
+
 export interface PendingRemoteRecovery {
   fileId: string;
   fileName: string;
   remoteRevision: number;
+  remoteSha256Status: Sha256ValidationStatus;
   remoteDataSha256: string;
   remoteRawSha256: string;
   remoteModifiedTime: string | null;
   remoteData: BackupDataPayload;
   remoteSummary: BackupStructureSummary;
   localSummary: BackupStructureSummary;
+  structureRows: RecoveryStructureDiffRow[];
   detectedAt: string;
 }
 
@@ -415,6 +455,10 @@ export interface AutoSyncStateSnapshot {
   isOfficialAuthorizedFile: boolean;
   installationId: string;
   pendingRecovery: PendingRemoteRecovery | null;
+  recoveryInProgress: boolean;
+  recoverySteps: SafeRecoveryStepProgress[];
+  recoveryError: string | null;
+  recoveryResult: SafeRemoteRecoveryResult | null;
   pendingConflict: PendingSyncConflict | null;
   debounceMs: number;
 }

@@ -14,9 +14,14 @@ import {
 import { OFFICIAL_BACKUP_FILENAME, OFFICIAL_BACKUP_FILE_ID } from './driveConfig';
 import {
   buildOfficialBackupEnvelopeV1,
+  buildRecoveryStructureDiffRows,
+  captureRawOfficialProgressStorage,
   createEmptyBackupDataPayload,
+  readAndValidateOfficialProgressFromStorage,
   reconcileBackupData,
+  restoreRawOfficialProgressStorage,
   sanitizeBackupDataForDrive,
+  writeOfficialProgressToStorage,
 } from './syncMergeService';
 import type {
   AutoSyncStateSnapshot,
@@ -25,6 +30,9 @@ import type {
   DriveSyncStatus,
   PendingRemoteRecovery,
   PendingSyncConflict,
+  SafeRecoveryStepProgress,
+  SafeRemoteRecoveryResult,
+  Sha256ValidationStatus,
   SyncKnownRemoteVersion,
 } from './types';
 
@@ -272,6 +280,10 @@ export class DriveAutoSyncEngine {
   private knownRemote: SyncKnownRemoteVersion | null;
   private lastSyncedData: BackupDataPayload | null = null;
   private pendingRecovery: PendingRemoteRecovery | null = null;
+  private recoveryInProgress = false;
+  private recoverySteps: SafeRecoveryStepProgress[] = [];
+  private recoveryError: string | null = null;
+  private recoveryResult: SafeRemoteRecoveryResult | null = null;
   private pendingConflict: PendingSyncConflict | null = null;
 
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -411,6 +423,10 @@ export class DriveAutoSyncEngine {
       isOfficialAuthorizedFile,
       installationId: this.installationId,
       pendingRecovery: this.pendingRecovery,
+      recoveryInProgress: this.recoveryInProgress,
+      recoverySteps: this.recoverySteps.map((step) => ({ ...step })),
+      recoveryError: this.recoveryError,
+      recoveryResult: this.recoveryResult,
       pendingConflict: this.pendingConflict,
       debounceMs: this.debounceMs,
     };
@@ -545,6 +561,238 @@ export class DriveAutoSyncEngine {
     this.emit();
   }
 
+  private createInitialRecoverySteps(): SafeRecoveryStepProgress[] {
+    return [
+      { id: 'get_remote', label: '1. Nova leitura GET do arquivo remoto', status: 'pending' },
+      { id: 'verify_identity', label: '2. Validação do File ID e nome oficial', status: 'pending' },
+      { id: 'verify_schema_sha', label: '3. Validação do schema v1 e integridade SHA-256', status: 'pending' },
+      { id: 'backup_local_memory', label: '4. Cópia temporária dos dados locais em memória', status: 'pending' },
+      { id: 'verify_local_empty', label: '5. Confirmação de que as 7 estruturas locais estão vazias', status: 'pending' },
+      { id: 'write_local_storage', label: '6. Restauração das 7 estruturas no localStorage', status: 'pending' },
+      { id: 'revalidate_local', label: '7. Revalidação das 7 estruturas locais', status: 'pending' },
+      { id: 'compare_final', label: '8. Comparação final de totais e SHA-256 (local × Drive)', status: 'pending' },
+    ];
+  }
+
+  private updateRecoveryStep(
+    id: string,
+    status: SafeRecoveryStepProgress['status'],
+    detail?: string
+  ): void {
+    this.recoverySteps = this.recoverySteps.map((step) =>
+      step.id === id ? { ...step, status, detail } : step
+    );
+    this.emit();
+  }
+
+  private isLocalEnvironmentStrictlyEmpty(localStateData: BackupDataPayload): {
+    empty: boolean;
+    stateCount: number;
+    storageCount: number;
+    storageValid: boolean;
+    storageErrors: string[];
+    effectiveLocalData: BackupDataPayload;
+  } {
+    const cleanState = sanitizeBackupDataForDrive(localStateData);
+    const stateCount = summarizeBackupData(cleanState).totalItemsCount;
+
+    if (!this.storage) {
+      return {
+        empty: stateCount === 0,
+        stateCount,
+        storageCount: 0,
+        storageValid: true,
+        storageErrors: [],
+        effectiveLocalData: cleanState,
+      };
+    }
+
+    const storageCheck = readAndValidateOfficialProgressFromStorage(this.storage);
+    const effectiveLocalData =
+      stateCount > 0 ? cleanState : storageCheck.totalRecords > 0 ? storageCheck.data : cleanState;
+    return {
+      empty: stateCount === 0 && storageCheck.valid && storageCheck.totalRecords === 0,
+      stateCount,
+      storageCount: storageCheck.totalRecords,
+      storageValid: storageCheck.valid,
+      storageErrors: storageCheck.errors,
+      effectiveLocalData,
+    };
+  }
+
+  /**
+   * Avalia o resultado de uma leitura ao vivo (GET) já validada e atualiza o estado
+   * compartilhado (equivalente, oferta de recuperação segura ou conflito para reconciliação).
+   */
+  async evaluateLiveRemoteRead(input: {
+    fileId: string;
+    fileName: string;
+    revision: number;
+    data: BackupDataPayload;
+    sha256Status: Sha256ValidationStatus;
+    dataSha256: string;
+    rawSha256: string;
+    modifiedTime: string | null;
+    rawParsedRoot: Record<string, unknown>;
+    verifiedAt?: string;
+    schedulePushIfLocalOnly?: boolean;
+  }): Promise<AutoSyncStateSnapshot> {
+    if (
+      input.fileId.trim() !== this.authorizedFileId ||
+      input.fileName.trim() !== OFFICIAL_BACKUP_FILENAME
+    ) {
+      this.emit();
+      return this.getSnapshot();
+    }
+
+    const verifiedAt = input.verifiedAt ?? this.nowFn().toISOString();
+    const remoteData = sanitizeBackupDataForDrive(input.data);
+    const remoteSummary = summarizeBackupData(remoteData);
+
+    const localCheck = this.isLocalEnvironmentStrictlyEmpty(this.getLocalData());
+    const localData = localCheck.effectiveLocalData;
+    const localSha = await computeBackupDataSha256(localData);
+    const localSummary = summarizeBackupData(localData);
+
+    this.localDataSha256 = localSha;
+    this.lastObservedLocalSha256 = localSha;
+    this.localRecordsCount = localSummary.totalItemsCount;
+    this.lastError = null;
+    this.lastErrorCode = null;
+    this.lastHttpStatus = null;
+
+    if (localSha === input.dataSha256) {
+      this.pendingRecovery = null;
+      this.pendingConflict = null;
+      this.hasPendingChanges = false;
+      this.knownRemote = {
+        fileId: input.fileId,
+        fileName: input.fileName,
+        revision: input.revision,
+        dataSha256: input.dataSha256,
+        rawSha256: input.rawSha256,
+        modifiedTime: input.modifiedTime,
+        totalRemoteRecords: remoteSummary.totalItemsCount,
+        verifiedAt,
+      };
+      this.lastSyncedData = remoteData;
+      this.lastSyncedAt = verifiedAt;
+      this.persistMeta();
+      this.setStatus(this.enabled ? 'synced' : 'disabled');
+      return this.getSnapshot();
+    }
+
+    // Instalação local estritamente vazia nas 7 estruturas e Drive preenchido
+    if (localCheck.empty && remoteSummary.totalItemsCount > 0) {
+      this.pendingConflict = null;
+      this.hasPendingChanges = false;
+      this.knownRemote = {
+        fileId: input.fileId,
+        fileName: input.fileName,
+        revision: input.revision,
+        dataSha256: input.dataSha256,
+        rawSha256: input.rawSha256,
+        modifiedTime: input.modifiedTime,
+        totalRemoteRecords: remoteSummary.totalItemsCount,
+        verifiedAt,
+      };
+      this.persistMeta();
+
+      if (input.sha256Status !== 'verified') {
+        this.pendingRecovery = null;
+        this.lastError =
+          'O arquivo remoto possui registros, mas o campo SHA-256 não está confirmado. A recuperação automática foi bloqueada por segurança.';
+        this.lastErrorCode = 'SHA256_UNVERIFIED';
+        this.lastHttpStatus = null;
+        this.setStatus('error');
+        return this.getSnapshot();
+      }
+
+      this.pendingRecovery = {
+        fileId: input.fileId,
+        fileName: input.fileName,
+        remoteRevision: input.revision,
+        remoteSha256Status: input.sha256Status,
+        remoteDataSha256: input.dataSha256,
+        remoteRawSha256: input.rawSha256,
+        remoteModifiedTime: input.modifiedTime,
+        remoteData,
+        remoteSummary,
+        localSummary,
+        structureRows: buildRecoveryStructureDiffRows(localData, remoteData),
+        detectedAt: verifiedAt,
+      };
+      this.setStatus('conflict');
+      return this.getSnapshot();
+    }
+
+    // Local preenchido e Drive vazio
+    if (localSummary.totalItemsCount > 0 && remoteSummary.totalItemsCount === 0) {
+      this.pendingRecovery = null;
+      this.pendingConflict = null;
+      this.knownRemote = {
+        fileId: input.fileId,
+        fileName: input.fileName,
+        revision: input.revision,
+        dataSha256: input.dataSha256,
+        rawSha256: input.rawSha256,
+        modifiedTime: input.modifiedTime,
+        totalRemoteRecords: 0,
+        verifiedAt,
+      };
+      this.persistMeta();
+      this.hasPendingChanges = true;
+      if (this.enabled && input.schedulePushIfLocalOnly !== false) {
+        this.setStatus('pending');
+        this.scheduleDebouncedSync();
+      } else {
+        this.setStatus(this.enabled ? 'pending' : 'disabled');
+      }
+      return this.getSnapshot();
+    }
+
+    // Há dados locais (ou inconsistência no localStorage) e dados remotos divergentes → reconciliação
+    const reconciliation = await reconcileBackupData({
+      local: localData,
+      remote: remoteData,
+      baseData: this.lastSyncedData,
+    });
+
+    this.pendingRecovery = null;
+    this.knownRemote = {
+      fileId: input.fileId,
+      fileName: input.fileName,
+      revision: input.revision,
+      dataSha256: input.dataSha256,
+      rawSha256: input.rawSha256,
+      modifiedTime: input.modifiedTime,
+      totalRemoteRecords: remoteSummary.totalItemsCount,
+      verifiedAt,
+    };
+    this.persistMeta();
+    this.pendingConflict = {
+      fileId: input.fileId,
+      fileName: input.fileName,
+      detectedAt: verifiedAt,
+      reason: !localCheck.storageValid
+        ? `Foram encontradas chaves locais inválidas (${localCheck.storageErrors.join(' ')}). A recuperação direta foi bloqueada para evitar perda de dados.`
+        : 'Foram encontrados dados locais e remotos diferentes ao verificar o Google Drive. Nenhuma sobrescrita automática foi executada.',
+      localData,
+      localDataSha256: localSha,
+      localSummary,
+      remoteData,
+      remoteDataSha256: input.dataSha256,
+      remoteRawSha256: input.rawSha256,
+      remoteRevision: input.revision,
+      remoteModifiedTime: input.modifiedTime,
+      remoteSummary,
+      reconciliation,
+      baseEnvelopeRoot: input.rawParsedRoot,
+    };
+    this.setStatus('conflict');
+    return this.getSnapshot();
+  }
+
   /**
    * Ativa ou desativa a sincronização automática explicitamente.
    */
@@ -580,6 +828,30 @@ export class DriveAutoSyncEngine {
     this.setStatus(this.computeRestingStatus());
   }
 
+  /**
+   * Ativa a sincronização automática após a recuperação concluída executando
+   * primeiro uma verificação somente leitura (GET) para confirmar equivalência
+   * sem disparar PATCH desnecessário.
+   */
+  async enableAutoSyncAfterRecovery(): Promise<AutoSyncStateSnapshot> {
+    this.enabled = true;
+    savePersistedEnabled(this.storage, true);
+    this.clearDebounceTimer();
+    this.hasPendingChanges = false;
+    this.emit();
+
+    const snapshot = await this.checkRemoteOnConnect();
+    if (this.recoveryResult && snapshot.status === 'synced') {
+      this.recoveryResult = {
+        ...this.recoveryResult,
+        postRecoveryCheckCompleted: true,
+      };
+      this.emit();
+      return this.getSnapshot();
+    }
+    return snapshot;
+  }
+
   notifyLinkedFileChanged(): void {
     this.clearDebounceTimer();
     const linked = this.getLinkedFile();
@@ -587,6 +859,9 @@ export class DriveAutoSyncEngine {
       this.knownRemote = null;
       this.lastSyncedData = null;
       this.pendingRecovery = null;
+      this.recoverySteps = [];
+      this.recoveryError = null;
+      this.recoveryResult = null;
       this.pendingConflict = null;
       this.persistMeta();
     }
@@ -774,15 +1049,7 @@ export class DriveAutoSyncEngine {
         expectedFileName: OFFICIAL_BACKUP_FILENAME,
       });
 
-      const localData = sanitizeBackupDataForDrive(this.getLocalData());
-      const localSha = await computeBackupDataSha256(localData);
-      const localSummary = summarizeBackupData(localData);
       const verifiedAt = this.nowFn().toISOString();
-
-      this.localDataSha256 = localSha;
-      this.lastObservedLocalSha256 = localSha;
-      this.localRecordsCount = localSummary.totalItemsCount;
-
       this.onRemoteVerified?.({
         kind: 'read_check',
         fileId: remote.metadata.id,
@@ -791,100 +1058,19 @@ export class DriveAutoSyncEngine {
         completedAt: verifiedAt,
       });
 
-      if (localSha === remoteValidation.computedSha256) {
-        this.pendingRecovery = null;
-        this.pendingConflict = null;
-        this.hasPendingChanges = false;
-        this.knownRemote = {
-          fileId: remote.metadata.id,
-          fileName: remote.metadata.name,
-          revision: remoteValidation.envelope.revision,
-          dataSha256: remoteValidation.computedSha256,
-          rawSha256: remoteRawSha256,
-          modifiedTime: remote.metadata.modifiedTime ?? null,
-          totalRemoteRecords: remoteValidation.summary.totalItemsCount,
-          verifiedAt,
-        };
-        this.lastSyncedData = sanitizeBackupDataForDrive(remoteValidation.envelope.data);
-        this.lastSyncedAt = verifiedAt;
-        this.persistMeta();
-        this.setStatus(this.enabled ? 'synced' : 'disabled');
-        return this.getSnapshot();
-      }
-
-      // Instalação sem histórico local e Drive preenchido → oferece recuperação segura
-      if (localSummary.totalItemsCount === 0 && remoteValidation.summary.totalItemsCount > 0) {
-        this.pendingConflict = null;
-        this.pendingRecovery = {
-          fileId: remote.metadata.id,
-          fileName: remote.metadata.name,
-          remoteRevision: remoteValidation.envelope.revision,
-          remoteDataSha256: remoteValidation.computedSha256,
-          remoteRawSha256,
-          remoteModifiedTime: remote.metadata.modifiedTime ?? null,
-          remoteData: sanitizeBackupDataForDrive(remoteValidation.envelope.data),
-          remoteSummary: remoteValidation.summary,
-          localSummary,
-          detectedAt: verifiedAt,
-        };
-        this.hasPendingChanges = false;
-        this.setStatus('conflict');
-        return this.getSnapshot();
-      }
-
-      // Local preenchido e Drive vazio (sem alterações remotas inesperadas)
-      if (localSummary.totalItemsCount > 0 && remoteValidation.summary.totalItemsCount === 0) {
-        this.pendingRecovery = null;
-        this.pendingConflict = null;
-        this.knownRemote = {
-          fileId: remote.metadata.id,
-          fileName: remote.metadata.name,
-          revision: remoteValidation.envelope.revision,
-          dataSha256: remoteValidation.computedSha256,
-          rawSha256: remoteRawSha256,
-          modifiedTime: remote.metadata.modifiedTime ?? null,
-          totalRemoteRecords: 0,
-          verifiedAt,
-        };
-        this.persistMeta();
-        this.hasPendingChanges = true;
-        if (this.enabled) {
-          this.setStatus('pending');
-          this.scheduleDebouncedSync();
-        } else {
-          this.setStatus('disabled');
-        }
-        return this.getSnapshot();
-      }
-
-      // Ambos preenchidos e diferentes → calcula reconciliação sem sobrescrever automaticamente
-      const reconciliation = await reconcileBackupData({
-        local: localData,
-        remote: remoteValidation.envelope.data,
-        baseData: this.lastSyncedData,
-      });
-
-      this.pendingRecovery = null;
-      this.pendingConflict = {
+      return this.evaluateLiveRemoteRead({
         fileId: remote.metadata.id,
         fileName: remote.metadata.name,
-        detectedAt: verifiedAt,
-        reason:
-          'Foram encontrados dados locais e remotos diferentes ao verificar o Google Drive. Nenhuma sobrescrita automática foi executada.',
-        localData,
-        localDataSha256: localSha,
-        localSummary,
-        remoteData: sanitizeBackupDataForDrive(remoteValidation.envelope.data),
-        remoteDataSha256: remoteValidation.computedSha256,
-        remoteRawSha256,
-        remoteRevision: remoteValidation.envelope.revision,
-        remoteModifiedTime: remote.metadata.modifiedTime ?? null,
-        remoteSummary: remoteValidation.summary,
-        reconciliation,
-        baseEnvelopeRoot: remote.parsedJson as Record<string, unknown>,
-      };
-      this.setStatus('conflict');
-      return this.getSnapshot();
+        revision: remoteValidation.envelope.revision,
+        data: remoteValidation.envelope.data,
+        sha256Status: remoteValidation.sha256Status,
+        dataSha256: remoteValidation.computedSha256,
+        rawSha256: remoteRawSha256,
+        modifiedTime: remote.metadata.modifiedTime ?? null,
+        rawParsedRoot: remote.parsedJson as Record<string, unknown>,
+        verifiedAt,
+        schedulePushIfLocalOnly: true,
+      });
     } catch (err) {
       this.handleSyncError(err, false);
       return this.getSnapshot();
@@ -1030,20 +1216,32 @@ export class DriveAutoSyncEngine {
         beforeValidation.summary.totalItemsCount > 0;
 
       if (firstSyncLocalEmptyRemotePopulated) {
-        this.pendingRecovery = {
-          fileId: beforeRemote.metadata.id,
-          fileName: beforeRemote.metadata.name,
-          remoteRevision: beforeValidation.envelope.revision,
-          remoteDataSha256: beforeValidation.computedSha256,
-          remoteRawSha256: beforeRawSha256,
-          remoteModifiedTime: beforeRemote.metadata.modifiedTime ?? null,
-          remoteData: sanitizeBackupDataForDrive(beforeValidation.envelope.data),
-          remoteSummary: beforeValidation.summary,
-          localSummary,
-          detectedAt: this.nowFn().toISOString(),
-        };
-        this.queuedResyncAfterFlight = false;
-        this.setStatus('conflict');
+        const cleanRemote = sanitizeBackupDataForDrive(beforeValidation.envelope.data);
+        if (beforeValidation.sha256Status === 'verified') {
+          this.pendingRecovery = {
+            fileId: beforeRemote.metadata.id,
+            fileName: beforeRemote.metadata.name,
+            remoteRevision: beforeValidation.envelope.revision,
+            remoteSha256Status: beforeValidation.sha256Status,
+            remoteDataSha256: beforeValidation.computedSha256,
+            remoteRawSha256: beforeRawSha256,
+            remoteModifiedTime: beforeRemote.metadata.modifiedTime ?? null,
+            remoteData: cleanRemote,
+            remoteSummary: beforeValidation.summary,
+            localSummary,
+            structureRows: buildRecoveryStructureDiffRows(localSnapshot, cleanRemote),
+            detectedAt: this.nowFn().toISOString(),
+          };
+          this.queuedResyncAfterFlight = false;
+          this.setStatus('conflict');
+        } else {
+          this.pendingRecovery = null;
+          this.lastError =
+            'O arquivo remoto possui registros, mas o campo SHA-256 não está confirmado. Envio e recuperação foram bloqueados.';
+          this.lastErrorCode = 'SHA256_UNVERIFIED';
+          this.queuedResyncAfterFlight = false;
+          this.setStatus('error');
+        }
         return this.getSnapshot();
       }
 
@@ -1248,40 +1446,330 @@ export class DriveAutoSyncEngine {
   }
 
   /**
-   * Aceita a recuperação do progresso salvo no Google Drive (para instalação vazia),
-   * sem disparar loop de gravação de volta ao Drive.
+   * Executa o procedimento seguro e verificado de recuperação em navegador vazio:
+   * 1. Nova leitura GET do arquivo remoto.
+   * 2. Validação do File ID e nome oficial.
+   * 3. Validação do schema v1 e SHA-256 confirmado.
+   * 4. Cópia temporária dos dados locais em memória (para rollback).
+   * 5. Confirmação de que as 7 estruturas locais estão vazias (caso contrário,
+   *    aborta sem sobrescrever e encaminha para reconciliação).
+   * 6. Restauração das 7 estruturas remotas no localStorage e no estado React sem loop.
+   * 7. Releitura e revalidação das 7 estruturas locais no localStorage.
+   * 8. Comparação final de totais e SHA-256 canônico (local × Drive).
+   * 9. Confirmação "Recuperação concluída" — nunca executa PATCH ou POST.
    */
-  acceptPendingRemoteRecovery(): AutoSyncStateSnapshot {
-    const pending = this.pendingRecovery;
-    if (!pending) return this.getSnapshot();
+  async executeSafeRemoteRecovery(): Promise<SafeRemoteRecoveryResult | null> {
+    if (this.disposed || this.recoveryInProgress) return this.recoveryResult;
 
-    const verifiedAt = this.nowFn().toISOString();
-    this.pendingRecovery = null;
-    this.hasPendingChanges = false;
-    this.queuedResyncAfterFlight = false;
+    const authFile = this.isAuthorizedFileLinked();
+    if (!authFile.ok || !authFile.file) {
+      this.recoveryError = authFile.reason ?? 'Arquivo oficial não vinculado.';
+      this.emit();
+      return null;
+    }
+
+    if (!this.isOnlineFn()) {
+      this.recoveryError = 'Sem conexão com a internet para realizar a nova leitura GET.';
+      if (this.enabled) this.setStatus('offline');
+      else this.emit();
+      return null;
+    }
+
+    const token = this.getAccessToken();
+    if (!token) {
+      this.onAuthExpired?.();
+      this.recoveryError = 'Autorização Google ausente ou expirada. Reconecte antes de recuperar.';
+      this.setStatus('auth_expired');
+      return null;
+    }
+
     this.clearDebounceTimer();
+    this.recoveryInProgress = true;
+    this.recoveryError = null;
+    this.recoveryResult = null;
+    this.recoverySteps = this.createInitialRecoverySteps();
+    this.lastAttemptAt = this.nowFn().toISOString();
+    this.emit();
 
-    this.knownRemote = {
-      fileId: pending.fileId,
-      fileName: pending.fileName,
-      revision: pending.remoteRevision,
-      dataSha256: pending.remoteDataSha256,
-      rawSha256: pending.remoteRawSha256,
-      modifiedTime: pending.remoteModifiedTime,
-      totalRemoteRecords: pending.remoteSummary.totalItemsCount,
-      verifiedAt,
+    let previousLocalState: BackupDataPayload | null = null;
+    let previousLocalSha: string | null = null;
+    let previousRawStorage: Record<string, string | null> | null = null;
+    let currentStepId = 'get_remote';
+    let localMutated = false;
+
+    const rollbackLocal = () => {
+      if (!localMutated) return;
+      if (this.storage && previousRawStorage) {
+        try {
+          restoreRawOfficialProgressStorage(this.storage, previousRawStorage);
+        } catch {
+          // ignore secondary rollback failure
+        }
+      }
+      if (previousLocalState && previousLocalSha !== null) {
+        this.applyDataWithoutLoop(previousLocalState, previousLocalSha);
+      }
+      localMutated = false;
     };
-    this.lastSyncedData = pending.remoteData;
-    this.lastSyncedAt = verifiedAt;
-    this.persistMeta();
 
-    this.applyDataWithoutLoop(pending.remoteData, pending.remoteDataSha256);
-    this.setStatus(this.enabled ? 'synced' : 'disabled');
-    return this.getSnapshot();
+    try {
+      // Etapa 1: Nova leitura GET ao vivo do arquivo remoto
+      this.updateRecoveryStep('get_remote', 'running');
+      const remote = await readOfficialBackupFromDrive(authFile.file.fileId, token, {
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+        fetchImpl: this.fetchImpl,
+      });
+      this.updateRecoveryStep(
+        'get_remote',
+        'done',
+        `${new TextEncoder().encode(remote.rawText).byteLength} bytes lidos via GET.`
+      );
+
+      // Etapa 2: Validar File ID e nome oficial
+      currentStepId = 'verify_identity';
+      this.updateRecoveryStep('verify_identity', 'running');
+      if (remote.metadata.id !== this.authorizedFileId) {
+        throw new DriveApiError(
+          'UNAUTHORIZED_FILE_ID',
+          `File ID remoto ("${remote.metadata.id}") diverge do oficial (${this.authorizedFileId}).`
+        );
+      }
+      if (remote.metadata.name !== OFFICIAL_BACKUP_FILENAME) {
+        throw new DriveApiError(
+          'INVALID_FILENAME',
+          `Nome remoto ("${remote.metadata.name}") diverge do oficial "${OFFICIAL_BACKUP_FILENAME}".`
+        );
+      }
+      this.updateRecoveryStep(
+        'verify_identity',
+        'done',
+        `${remote.metadata.name} (${remote.metadata.id})`
+      );
+
+      // Etapa 3: Validar schema v1 e SHA-256 confirmado
+      currentStepId = 'verify_schema_sha';
+      this.updateRecoveryStep('verify_schema_sha', 'running');
+      const remoteRawSha256 = await computeSha256Hex(remote.rawText);
+      const remoteValidation = await validateAndSummarizeBackup({
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        rawJsonText: remote.rawText,
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+      });
+      if (remoteValidation.sha256Status !== 'verified') {
+        throw new BackupValidationError(
+          'SHA256_MISMATCH',
+          'O arquivo remoto não possui SHA-256 confirmado. Recuperação interrompida.'
+        );
+      }
+      if (remoteValidation.summary.totalItemsCount === 0) {
+        this.updateRecoveryStep(
+          'verify_schema_sha',
+          'done',
+          'Arquivo oficial válido, porém vazio (0 registros). Nenhuma restauração necessária.'
+        );
+        this.pendingRecovery = null;
+        await this.evaluateLiveRemoteRead({
+          fileId: remote.metadata.id,
+          fileName: remote.metadata.name,
+          revision: remoteValidation.envelope.revision,
+          data: remoteValidation.envelope.data,
+          sha256Status: remoteValidation.sha256Status,
+          dataSha256: remoteValidation.computedSha256,
+          rawSha256: remoteRawSha256,
+          modifiedTime: remote.metadata.modifiedTime ?? null,
+          rawParsedRoot: remote.parsedJson as Record<string, unknown>,
+          schedulePushIfLocalOnly: false,
+        });
+        return null;
+      }
+      this.updateRecoveryStep(
+        'verify_schema_sha',
+        'done',
+        `v${remoteValidation.envelope.schemaVersion}, rev. ${remoteValidation.envelope.revision}, SHA-256 ${remoteValidation.computedSha256.slice(0, 12)}…`
+      );
+
+      // Etapa 4: Cópia temporária dos dados locais existentes em memória
+      currentStepId = 'backup_local_memory';
+      this.updateRecoveryStep('backup_local_memory', 'running');
+      previousLocalState = sanitizeBackupDataForDrive(this.getLocalData());
+      previousLocalSha = await computeBackupDataSha256(previousLocalState);
+      previousRawStorage = this.storage
+        ? captureRawOfficialProgressStorage(this.storage)
+        : null;
+      const localCountBefore = summarizeBackupData(previousLocalState).totalItemsCount;
+      this.updateRecoveryStep(
+        'backup_local_memory',
+        'done',
+        `Snapshot temporário salvo em memória (${localCountBefore} registro(s)).`
+      );
+
+      // Etapa 5: Confirmar que as 7 estruturas locais estão estritamente vazias
+      currentStepId = 'verify_local_empty';
+      this.updateRecoveryStep('verify_local_empty', 'running');
+      const localCheck = this.isLocalEnvironmentStrictlyEmpty(previousLocalState);
+      if (!localCheck.empty) {
+        const message = !localCheck.storageValid
+          ? 'Foram detectados dados inválidos no localStorage. A restauração direta foi interrompida e encaminhada para reconciliação.'
+          : `Foram detectados dados locais existentes (${Math.max(localCheck.stateCount, localCheck.storageCount)} registro(s)). A restauração destrutiva foi bloqueada e encaminhada para reconciliação.`;
+        this.updateRecoveryStep('verify_local_empty', 'error', message);
+        this.recoveryError = message;
+        await this.evaluateLiveRemoteRead({
+          fileId: remote.metadata.id,
+          fileName: remote.metadata.name,
+          revision: remoteValidation.envelope.revision,
+          data: remoteValidation.envelope.data,
+          sha256Status: remoteValidation.sha256Status,
+          dataSha256: remoteValidation.computedSha256,
+          rawSha256: remoteRawSha256,
+          modifiedTime: remote.metadata.modifiedTime ?? null,
+          rawParsedRoot: remote.parsedJson as Record<string, unknown>,
+          schedulePushIfLocalOnly: false,
+        });
+        return null;
+      }
+      this.updateRecoveryStep('verify_local_empty', 'done', '0 registros nas 7 estruturas locais.');
+
+      // Etapa 6: Restaurar as 7 estruturas remotas no localStorage e no estado React sem loop
+      currentStepId = 'write_local_storage';
+      this.updateRecoveryStep('write_local_storage', 'running');
+      const remoteCleanData = sanitizeBackupDataForDrive(remoteValidation.envelope.data);
+      localMutated = true;
+      if (this.storage) {
+        writeOfficialProgressToStorage(this.storage, remoteCleanData);
+      }
+      this.applyDataWithoutLoop(remoteCleanData, remoteValidation.computedSha256);
+      this.updateRecoveryStep(
+        'write_local_storage',
+        'done',
+        `7 estruturas restauradas (${remoteValidation.summary.totalItemsCount} registro(s)) sem alterar preferências de interface.`
+      );
+
+      // Etapa 7: Validar novamente as 7 estruturas locais
+      currentStepId = 'revalidate_local';
+      this.updateRecoveryStep('revalidate_local', 'running');
+      const revalidated = this.storage
+        ? readAndValidateOfficialProgressFromStorage(this.storage, {
+            requireAllKeysPresent: true,
+          })
+        : {
+            valid: true,
+            data: sanitizeBackupDataForDrive(this.getLocalData()),
+            totalRecords: summarizeBackupData(
+              sanitizeBackupDataForDrive(this.getLocalData())
+            ).totalItemsCount,
+            errors: [] as string[],
+          };
+      if (!revalidated.valid) {
+        throw new Error(
+          `Falha ao revalidar as estruturas locais restauradas: ${revalidated.errors.join(' ')}`
+        );
+      }
+      this.updateRecoveryStep(
+        'revalidate_local',
+        'done',
+        `7/7 estruturas locais íntegras (${revalidated.totalRecords} registro(s)).`
+      );
+
+      // Etapa 8: Comparar totais e conteúdos (SHA-256 canônico) entre local e Drive
+      currentStepId = 'compare_final';
+      this.updateRecoveryStep('compare_final', 'running');
+      const localShaAfter = await computeBackupDataSha256(revalidated.data);
+      const structureRows = buildRecoveryStructureDiffRows(
+        revalidated.data,
+        remoteCleanData
+      );
+      const sha256Match = localShaAfter === remoteValidation.computedSha256;
+      const totalsMatch =
+        revalidated.totalRecords === remoteValidation.summary.totalItemsCount &&
+        structureRows.every((row) => row.matches);
+
+      if (!sha256Match || !totalsMatch) {
+        throw new DriveApiError(
+          'INTEGRITY_MISMATCH',
+          'Divergência detectada na comparação final entre os dados restaurados localmente e o Google Drive. O estado anterior foi restaurado da cópia em memória.'
+        );
+      }
+      this.updateRecoveryStep(
+        'compare_final',
+        'done',
+        `Equivalência confirmada: ${revalidated.totalRecords} local = ${remoteValidation.summary.totalItemsCount} Drive (SHA-256 idêntico).`
+      );
+
+      // Etapa 9: Confirmar conclusão (zero PATCH/POST)
+      const completedAt = this.nowFn().toISOString();
+      this.pendingRecovery = null;
+      this.pendingConflict = null;
+      this.hasPendingChanges = false;
+      this.queuedResyncAfterFlight = false;
+      this.localDataSha256 = localShaAfter;
+      this.lastObservedLocalSha256 = localShaAfter;
+      this.localRecordsCount = revalidated.totalRecords;
+      this.knownRemote = {
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        revision: remoteValidation.envelope.revision,
+        dataSha256: remoteValidation.computedSha256,
+        rawSha256: remoteRawSha256,
+        modifiedTime: remote.metadata.modifiedTime ?? null,
+        totalRemoteRecords: remoteValidation.summary.totalItemsCount,
+        verifiedAt: completedAt,
+      };
+      this.lastSyncedData = remoteCleanData;
+      this.lastSyncedAt = completedAt;
+      this.persistMeta();
+
+      const result: SafeRemoteRecoveryResult = {
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        completedAt,
+        remoteRevision: remoteValidation.envelope.revision,
+        remoteModifiedTime: remote.metadata.modifiedTime ?? null,
+        remoteDataSha256: remoteValidation.computedSha256,
+        localDataSha256After: localShaAfter,
+        remoteRawSha256,
+        sha256Match: true,
+        totalsMatch: true,
+        totalLocalRecordsBefore: localCountBefore,
+        totalLocalRecordsAfter: revalidated.totalRecords,
+        totalRemoteRecords: remoteValidation.summary.totalItemsCount,
+        structureRows,
+        patchExecuted: false,
+        postExecuted: false,
+        postRecoveryCheckCompleted: false,
+        steps: this.recoverySteps.map((step) => ({ ...step })),
+      };
+      this.recoveryResult = result;
+      this.setStatus(this.enabled ? 'synced' : 'disabled');
+      return result;
+    } catch (err) {
+      rollbackLocal();
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Falha inesperada durante a recuperação segura do backup.';
+      this.updateRecoveryStep(currentStepId, 'error', message);
+      this.recoveryError = message;
+      this.recoveryResult = null;
+      if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
+        this.onAuthExpired?.();
+        this.setStatus('auth_expired');
+      } else if (err instanceof DriveApiError && err.code === 'NETWORK_ERROR') {
+        this.setStatus('offline');
+      } else {
+        this.emit();
+      }
+      return null;
+    } finally {
+      this.recoveryInProgress = false;
+      this.emit();
+    }
   }
 
   dismissPendingRemoteRecovery(): AutoSyncStateSnapshot {
     this.pendingRecovery = null;
+    this.recoveryError = null;
+    this.recoverySteps = [];
     this.setStatus(this.computeRestingStatus());
     return this.getSnapshot();
   }

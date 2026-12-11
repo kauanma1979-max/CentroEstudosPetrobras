@@ -278,7 +278,7 @@ export async function validateAndSummarizeBackup(input: {
   };
 }
 
-const EXPECTED_STRUCTURE_SPECS: Array<{
+export const EXPECTED_STRUCTURE_SPECS: Array<{
   key: BackupStructureKey;
   label: string;
   storageKey: string;

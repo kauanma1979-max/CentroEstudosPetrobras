@@ -484,6 +484,7 @@ function BackupSyncViewContent({
       setOperationState(createInitialDriveOperationState());
       setPickerDiagnostic(null);
       syncEngine?.notifyLinkedFileChanged();
+      void syncEngine?.checkRemoteOnConnect();
       setFeedback({
         type: 'success',
         message: `Arquivo oficial "${selected.fileName}" selecionado (File ID capturado). Nenhuma alteração foi feita no arquivo.`,
@@ -623,15 +624,18 @@ function BackupSyncViewContent({
         });
         if (syncEngine) {
           const rawSha256 = await computeSha256Hex(remote.rawText);
-          syncEngine.recordVerifiedRemoteBaseline({
+          await syncEngine.evaluateLiveRemoteRead({
             fileId: remote.metadata.id,
             fileName: remote.metadata.name,
             revision: result.envelope.revision,
             data: result.envelope.data,
+            sha256Status: result.sha256Status,
             dataSha256: result.computedSha256,
             rawSha256,
             modifiedTime: remote.metadata.modifiedTime ?? null,
+            rawParsedRoot: remote.parsedJson as Record<string, unknown>,
             verifiedAt: readAt,
+            schedulePushIfLocalOnly: false,
           });
         }
         setFeedback({
@@ -893,6 +897,7 @@ function BackupSyncViewContent({
     setRegularizationResult(null);
     setOperationState(createInitialDriveOperationState());
     syncEngine?.notifyLinkedFileChanged();
+    void syncEngine?.checkRemoteOnConnect();
     setRenameCandidate(null);
     setRenameConfirmed(false);
     setConflictConfirmed(false);
@@ -1580,53 +1585,350 @@ function BackupSyncViewContent({
               </div>
             )}
 
-            {autoSyncState.pendingRecovery && (
-              <div className="space-y-3 rounded-lg border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-3.5">
-                <div className="font-semibold text-[var(--status-info)]">
-                  Progresso encontrado no Google Drive — recuperação opcional
+            {autoSyncState.pendingRecovery &&
+              autoSyncState.pendingRecovery.remoteSha256Status === 'verified' &&
+              autoSyncState.pendingRecovery.localSummary.totalItemsCount === 0 &&
+              autoSyncState.pendingRecovery.remoteSummary.totalItemsCount > 0 && (
+                <div
+                  aria-label="Recuperação segura do backup remoto"
+                  className="space-y-3 rounded-lg border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-3.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-[var(--status-info)]">
+                        Backup oficial pronto para recuperação neste navegador
+                      </div>
+                      <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">
+                        O arquivo{' '}
+                        <span className="font-mono">
+                          {autoSyncState.pendingRecovery.fileName}
+                        </span>{' '}
+                        foi validado com SHA-256 confirmado e este navegador está
+                        vazio nas sete estruturas oficiais. A recuperação executa
+                        somente leitura (<span className="font-mono">GET</span>) —
+                        nenhum <span className="font-mono">PATCH</span> ou{' '}
+                        <span className="font-mono">POST</span> será enviado ao
+                        Google Drive.
+                      </p>
+                    </div>
+                  </div>
+
+                  <dl className="grid grid-cols-1 gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:grid-cols-3">
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        Dados remotos encontrados
+                      </dt>
+                      <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {autoSyncState.pendingRecovery.remoteSummary.totalItemsCount}{' '}
+                        registro(s) (rev. {autoSyncState.pendingRecovery.remoteRevision})
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        Dados locais encontrados
+                      </dt>
+                      <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {autoSyncState.pendingRecovery.localSummary.totalItemsCount}{' '}
+                        registro(s) (7/7 vazias)
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        SHA-256 remoto confirmado
+                      </dt>
+                      <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--status-success)]">
+                        {autoSyncState.pendingRecovery.remoteDataSha256}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div className="overflow-x-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                    <table className="w-full border-collapse text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                          <th className="px-2.5 py-1.5 font-medium">Estrutura oficial</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">Local</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">Drive</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">Diferença</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {autoSyncState.pendingRecovery.structureRows.map((row) => (
+                          <tr
+                            key={row.key}
+                            className="border-b border-[var(--border-subtle)] last:border-b-0"
+                          >
+                            <td className="px-2.5 py-1.5 font-medium text-[var(--text-primary)]">
+                              {row.label}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                              {row.localCount}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-primary)]">
+                              {row.remoteCount}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--status-info)]">
+                              {row.delta > 0 ? `+${row.delta}` : row.delta}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={
+                        autoSyncState.recoveryInProgress ||
+                        autoSyncState.inFlight ||
+                        !authState.connected
+                      }
+                      onClick={() => {
+                        void syncEngine
+                          .executeSafeRemoteRecovery()
+                          .then((recovered) => {
+                            setLocalAudit(inspectLocalProgressStorage());
+                            if (recovered) {
+                              if (comparativeAudit && validationResult) {
+                                setComparativeAudit(
+                                  auditLocalVsDriveBackup({
+                                    fileId: recovered.fileId,
+                                    fileName: recovered.fileName,
+                                    remoteModifiedTime:
+                                      recovered.remoteModifiedTime ?? undefined,
+                                    remoteRawText: JSON.stringify(
+                                      validationResult.envelope
+                                    ),
+                                    remoteParsedJson: validationResult.envelope,
+                                    operationContext: {
+                                      writeStatus: 'read_only_verified',
+                                      completedAt: recovered.completedAt,
+                                    },
+                                  })
+                                );
+                              }
+                              setFeedback({
+                                type: 'success',
+                                message: `Recuperação concluída: ${recovered.totalLocalRecordsAfter} registro(s) restaurado(s) e confirmado(s) por SHA-256 sem executar PATCH ou POST no Drive.`,
+                              });
+                            }
+                          });
+                      }}
+                      className="ui-btn-primary"
+                    >
+                      {autoSyncState.recoveryInProgress ? (
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {autoSyncState.recoveryInProgress
+                          ? 'Recuperando e validando…'
+                          : 'Recuperar progresso do Google Drive neste navegador'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={autoSyncState.recoveryInProgress}
+                      onClick={() => syncEngine.dismissPendingRemoteRecovery()}
+                      className="ui-btn-secondary"
+                    >
+                      <span>Decidir depois</span>
+                    </button>
+                  </div>
                 </div>
-                <p className="leading-relaxed text-[var(--text-secondary)]">
-                  Este navegador está sem histórico local (0 registros), mas o
-                  arquivo oficial{' '}
-                  <span className="font-mono">
-                    {autoSyncState.pendingRecovery.fileName}
-                  </span>{' '}
-                  possui{' '}
-                  <strong className="text-[var(--text-primary)]">
-                    {autoSyncState.pendingRecovery.remoteSummary.totalItemsCount}{' '}
-                    registro(s)
-                  </strong>{' '}
-                  validado(s) (revisão{' '}
-                  {autoSyncState.pendingRecovery.remoteRevision}). Nenhuma
-                  sobrescrita ou restauração automática foi executada.
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      syncEngine.acceptPendingRemoteRecovery();
-                      setLocalAudit(inspectLocalProgressStorage());
-                      setFeedback({
-                        type: 'success',
-                        message:
-                          'Progresso remoto recuperado com sucesso sem disparar nova gravação no Google Drive.',
-                      });
-                    }}
-                    className="ui-btn-primary"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>Recuperar progresso do Drive</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => syncEngine.dismissPendingRemoteRecovery()}
-                    className="ui-btn-secondary"
-                  >
-                    <span>Decidir depois</span>
-                  </button>
+              )}
+
+            {(autoSyncState.recoveryInProgress ||
+              (autoSyncState.recoverySteps.length > 0 &&
+                !autoSyncState.recoveryResult)) && (
+              <div
+                aria-label="Progresso da recuperação do backup"
+                className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5"
+              >
+                <div className="font-semibold text-[var(--text-primary)]">
+                  Progresso da recuperação (somente leitura GET)
                 </div>
+                <ol className="space-y-1.5 text-[11px]">
+                  {autoSyncState.recoverySteps.map((step) => (
+                    <li
+                      key={step.id}
+                      className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-subtle)] pb-1 last:border-b-0 last:pb-0"
+                    >
+                      <span
+                        className={
+                          step.status === 'error'
+                            ? 'font-semibold text-[var(--status-error)]'
+                            : step.status === 'done'
+                            ? 'font-medium text-[var(--status-success)]'
+                            : step.status === 'running'
+                            ? 'font-semibold text-[var(--status-info)]'
+                            : 'text-[var(--text-muted)]'
+                        }
+                      >
+                        {step.label}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                        {step.detail ??
+                          (step.status === 'running'
+                            ? 'Em andamento…'
+                            : step.status === 'done'
+                            ? 'Concluída'
+                            : step.status === 'error'
+                            ? 'Interrompida'
+                            : 'Aguardando')}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+                {autoSyncState.recoveryError && (
+                  <p
+                    role="alert"
+                    className="rounded border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-2 text-[11px] text-[var(--status-error)]"
+                  >
+                    {autoSyncState.recoveryError}
+                  </p>
+                )}
               </div>
             )}
+
+            {autoSyncState.recoveryResult &&
+              autoSyncState.recoveryResult.sha256Match &&
+              autoSyncState.recoveryResult.totalsMatch && (
+                <div
+                  aria-label="Resultado final da recuperação"
+                  className="space-y-3 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)] p-3.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-2">
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-success)]" />
+                      <div>
+                        <div className="font-semibold text-[var(--status-success)]">
+                          Recuperação concluída
+                        </div>
+                        <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">
+                          As sete estruturas oficiais foram restauradas no{' '}
+                          <span className="font-mono">localStorage</span>,
+                          revalidadas e confirmadas com SHA-256 idêntico ao arquivo{' '}
+                          <span className="font-mono">
+                            {autoSyncState.recoveryResult.fileName}
+                          </span>{' '}
+                          (revisão {autoSyncState.recoveryResult.remoteRevision}) em{' '}
+                          {formatDateTime(autoSyncState.recoveryResult.completedAt)}.
+                          Nenhum <span className="font-mono">PATCH</span> ou{' '}
+                          <span className="font-mono">POST</span> foi executado no
+                          Google Drive.
+                        </p>
+                      </div>
+                    </div>
+
+                    {!autoSyncState.enabled ? (
+                      <button
+                        type="button"
+                        disabled={
+                          autoSyncState.inFlight ||
+                          busyAction !== null ||
+                          !authState.connected
+                        }
+                        onClick={() => {
+                          void syncEngine
+                            .enableAutoSyncAfterRecovery()
+                            .then((snap) => {
+                              setFeedback({
+                                type: snap.status === 'synced' ? 'success' : 'info',
+                                message:
+                                  snap.status === 'synced'
+                                    ? 'Sincronização automática ativada. A verificação inicial somente leitura (GET) confirmou equivalência sem executar PATCH.'
+                                    : `Sincronização automática ativada (status atual: ${snap.statusLabel}).`,
+                              });
+                            });
+                        }}
+                        className="ui-btn-primary"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        <span>Ativar sincronização automática</span>
+                      </button>
+                    ) : (
+                      <span className="font-medium text-[var(--status-success)]">
+                        {autoSyncState.recoveryResult.postRecoveryCheckCompleted
+                          ? 'Sincronização ativa — equivalência confirmada via GET (0 PATCH)'
+                          : 'Sincronização automática ativa'}
+                      </span>
+                    )}
+                  </div>
+
+                  <dl className="grid grid-cols-1 gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:grid-cols-4">
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        Registros locais (antes → depois)
+                      </dt>
+                      <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {autoSyncState.recoveryResult.totalLocalRecordsBefore} →{' '}
+                        {autoSyncState.recoveryResult.totalLocalRecordsAfter}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        Registros no Drive
+                      </dt>
+                      <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {autoSyncState.recoveryResult.totalRemoteRecords}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        Gravações no Drive
+                      </dt>
+                      <dd className="mt-0.5 font-mono font-semibold text-[var(--status-success)]">
+                        0 PATCH / 0 POST
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-[var(--text-muted)]">
+                        SHA-256 final (local = Drive)
+                      </dt>
+                      <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--status-success)]">
+                        {autoSyncState.recoveryResult.localDataSha256After}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div className="overflow-x-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                    <table className="w-full border-collapse text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                          <th className="px-2.5 py-1.5 font-medium">Estrutura oficial</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">Local</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">Drive</th>
+                          <th className="px-2.5 py-1.5 text-right font-medium">Validação</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {autoSyncState.recoveryResult.structureRows.map((row) => (
+                          <tr
+                            key={row.key}
+                            className="border-b border-[var(--border-subtle)] last:border-b-0"
+                          >
+                            <td className="px-2.5 py-1.5 font-medium text-[var(--text-primary)]">
+                              {row.label}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-primary)]">
+                              {row.localCount}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-primary)]">
+                              {row.remoteCount}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-medium text-[var(--status-success)]">
+                              {row.matches ? 'Equivalente' : 'Divergente'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
             {autoSyncState.pendingConflict && (
               <div className="space-y-3 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5">

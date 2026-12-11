@@ -4,9 +4,11 @@ import { DriveAutoSyncEngine } from './autoSyncEngine';
 import {
   buildOfficialBackupEnvelopeV1,
   createEmptyBackupDataPayload,
+  readAndValidateOfficialProgressFromStorage,
   reconcileBackupData,
   sanitizeBackupDataForDrive,
 } from './syncMergeService';
+import { computeBackupDataSha256 } from './backupService';
 import {
   OFFICIAL_BACKUP_FILENAME,
   OFFICIAL_BACKUP_FILE_ID,
@@ -568,11 +570,17 @@ test('8. Remote recovery on an empty browser restores progress without triggerin
   await engine.checkRemoteOnConnect();
 
   assert.equal(engine.getSnapshot().pendingRecovery?.remoteSummary.totalItemsCount, 1);
-  engine.acceptPendingRemoteRecovery();
+  const recovery = await engine.executeSafeRemoteRecovery();
   await wait(70);
 
+  assert.ok(recovery);
+  assert.equal(recovery.sha256Match, true);
+  assert.equal(recovery.totalsMatch, true);
+  assert.equal(recovery.patchExecuted, false);
+  assert.equal(recovery.postExecuted, false);
   assert.equal(local.studentAttempts.length, 1);
   assert.equal(drive.state.writeCount, 0);
+  assert.equal(drive.state.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'), false);
   assert.equal(engine.getSnapshot().status, 'synced');
   engine.dispose();
 });
@@ -781,3 +789,268 @@ test('HTTP 409, 429, and 503 map cleanly without losing pending changes', async 
     engine.dispose();
   }
 });
+
+test('Safe recovery: empty browser (Edge) with 6 remote records performs GET-only 8-step recovery, preserves all 7 structures + UI preference, verifies SHA-256, and activates auto-sync with GET-only check', async () => {
+  const remoteSix: BackupDataPayload = {
+    customQuestions: [makeCustomQuestion('cq-1', 'Bombas')],
+    performanceMap: {
+      Q1: { status: 'acerto', updatedAt: '2026-12-10T10:00:00.000Z' },
+    },
+    studentAttempts: [makeAttempt('a1', 'Q1', 'acerto', '2026-12-10T10:00:00.000Z')],
+    reasoningOverrides: { Q1: 'calculo' },
+    studiesMap: {},
+    simuladoAttempts: [makeSimuladoAttempt('sim-1', '2026-12-10T10:00:00.000Z', { Q1: 'A' })],
+    cesgranrio14StudyMap: {
+      21: {
+        status: 'dominada',
+        difficult: false,
+        favorite: true,
+        note: 'OK',
+        opened: true,
+        updatedAt: '2026-12-10T10:00:00.000Z',
+      },
+    },
+  };
+  const expectedSha = await computeBackupDataSha256(remoteSix);
+  const drive = await createMockDriveServer(remoteSix, 3);
+  const storage = createMemoryStorage();
+  storage.setItem('exam_intel_sidebar_collapsed_v1', 'true');
+
+  let local = createEmptyBackupDataPayload();
+  let engineRef: DriveAutoSyncEngine | null = null;
+
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 20,
+    defaultEnabled: false,
+    getAccessToken: () => 'edge-token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+      queueMicrotask(() => {
+        void engineRef?.notifyLocalDataChanged(local);
+      });
+    },
+    fetchImpl: drive.fetchImpl,
+    storage,
+  });
+  engineRef = engine;
+
+  await engine.primeLocalBaseline(local);
+  await engine.checkRemoteOnConnect();
+
+  const beforeSnap = engine.getSnapshot();
+  assert.equal(beforeSnap.enabled, false);
+  assert.ok(beforeSnap.pendingRecovery);
+  assert.equal(beforeSnap.pendingRecovery.localSummary.totalItemsCount, 0);
+  assert.equal(beforeSnap.pendingRecovery.remoteSummary.totalItemsCount, 6);
+  assert.equal(beforeSnap.pendingRecovery.remoteSha256Status, 'verified');
+  assert.equal(beforeSnap.pendingRecovery.structureRows.length, 7);
+
+  // Execute verified safe recovery (must perform a fresh GET and ZERO PATCH/POST)
+  const callsBefore = drive.state.calls.length;
+  const result = await engine.executeSafeRemoteRecovery();
+  await wait(60);
+
+  assert.ok(result);
+  assert.ok(drive.state.calls.length > callsBefore);
+  assert.equal(result.totalLocalRecordsBefore, 0);
+  assert.equal(result.totalLocalRecordsAfter, 6);
+  assert.equal(result.totalRemoteRecords, 6);
+  assert.equal(result.sha256Match, true);
+  assert.equal(result.totalsMatch, true);
+  assert.equal(result.localDataSha256After, expectedSha);
+  assert.equal(result.remoteDataSha256, expectedSha);
+  assert.equal(result.patchExecuted, false);
+  assert.equal(result.postExecuted, false);
+  assert.equal(result.steps.length, 8);
+  assert.equal(result.steps.every((s) => s.status === 'done'), true);
+
+  // Confirm all 7 localStorage keys exist and validate cleanly, UI preference untouched
+  const storedCheck = readAndValidateOfficialProgressFromStorage(storage, {
+    requireAllKeysPresent: true,
+  });
+  assert.equal(storedCheck.valid, true);
+  assert.equal(storedCheck.totalRecords, 6);
+  assert.equal(await computeBackupDataSha256(storedCheck.data), expectedSha);
+  assert.equal(storage.getItem('exam_intel_sidebar_collapsed_v1'), 'true');
+
+  // Enable auto-sync after recovery: first op MUST be read-only GET, zero PATCH
+  const snapAfterEnable = await engine.enableAutoSyncAfterRecovery();
+  await wait(60);
+  assert.equal(snapAfterEnable.enabled, true);
+  assert.equal(snapAfterEnable.status, 'synced');
+  assert.equal(snapAfterEnable.recoveryResult?.postRecoveryCheckCompleted, true);
+  assert.equal(
+    drive.state.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'),
+    false
+  );
+  engine.dispose();
+});
+
+test('Safe recovery: empty browser with empty Drive offers no recovery and executes no PATCH/POST', async () => {
+  const drive = await createMockDriveServer(createEmptyBackupDataPayload(), 1);
+  let local = createEmptyBackupDataPayload();
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 20,
+    defaultEnabled: false,
+    getAccessToken: () => 'token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+    },
+    fetchImpl: drive.fetchImpl,
+    storage: createMemoryStorage(),
+  });
+
+  await engine.primeLocalBaseline(local);
+  const snap = await engine.checkRemoteOnConnect();
+
+  assert.equal(snap.pendingRecovery, null);
+  assert.equal(snap.pendingConflict, null);
+  assert.equal(snap.localRecordsCount, 0);
+  assert.equal(snap.remoteRecordsCount, 0);
+  assert.equal(
+    drive.state.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'),
+    false
+  );
+  engine.dispose();
+});
+
+test('Safe recovery: non-empty browser with populated Drive refuses destructive recovery and routes to reconciliation', async () => {
+  const remoteData: BackupDataPayload = {
+    ...createEmptyBackupDataPayload(),
+    studentAttempts: [makeAttempt('r1', 'Q2', 'acerto', '2026-12-10T10:00:00.000Z')],
+  };
+  const drive = await createMockDriveServer(remoteData, 2);
+  const storage = createMemoryStorage();
+  let local = createEmptyBackupDataPayload();
+
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 20,
+    defaultEnabled: false,
+    getAccessToken: () => 'token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+    },
+    fetchImpl: drive.fetchImpl,
+    storage,
+  });
+
+  // Step 1: initially empty when checked
+  await engine.checkRemoteOnConnect();
+  assert.ok(engine.getSnapshot().pendingRecovery);
+
+  // Step 2: student records a local attempt right before confirming recovery
+  const localAttempt = makeAttempt('l1', 'Q1', 'erro', '2026-12-10T10:05:00.000Z');
+  local = {
+    ...createEmptyBackupDataPayload(),
+    studentAttempts: [localAttempt],
+  };
+  storage.setItem('exam_intel_student_attempts_v1', JSON.stringify([localAttempt]));
+
+  const result = await engine.executeSafeRemoteRecovery();
+  assert.equal(result, null);
+  const snap = engine.getSnapshot();
+  assert.equal(snap.recoveryResult, null);
+  assert.equal(snap.pendingRecovery, null);
+  assert.ok(snap.pendingConflict);
+  assert.equal(snap.status, 'conflict');
+  // Local attempt MUST remain intact
+  assert.equal(local.studentAttempts.length, 1);
+  assert.equal(local.studentAttempts[0].id, 'l1');
+  assert.equal(
+    drive.state.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'),
+    false
+  );
+  engine.dispose();
+});
+
+test('Safe recovery: blocks one-click recovery when remote sha256 field is absent', async () => {
+  const remoteData: BackupDataPayload = {
+    ...createEmptyBackupDataPayload(),
+    studentAttempts: [makeAttempt('r1', 'Q1', 'acerto', '2026-12-10T10:00:00.000Z')],
+  };
+  const drive = await createMockDriveServer(remoteData, 2);
+  const parsed = JSON.parse(drive.state.rawText) as Record<string, unknown>;
+  delete parsed.sha256;
+  drive.state.rawText = JSON.stringify(parsed);
+
+  let local = createEmptyBackupDataPayload();
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 20,
+    defaultEnabled: false,
+    getAccessToken: () => 'token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+    },
+    fetchImpl: drive.fetchImpl,
+    storage: createMemoryStorage(),
+  });
+
+  const snap = await engine.checkRemoteOnConnect();
+  assert.equal(snap.pendingRecovery, null);
+  assert.equal(snap.status, 'error');
+  assert.equal(snap.lastErrorCode, 'SHA256_UNVERIFIED');
+
+  const recovery = await engine.executeSafeRemoteRecovery();
+  assert.equal(recovery, null);
+  assert.equal(local.studentAttempts.length, 0);
+  engine.dispose();
+});
+
+test('Safe recovery: rolls back localStorage from in-memory snapshot if a storage write fails mid-recovery', async () => {
+  const remoteData: BackupDataPayload = {
+    customQuestions: [makeCustomQuestion('cq-1', 'Termo')],
+    performanceMap: { Q1: { status: 'acerto', updatedAt: '2026-12-10T10:00:00.000Z' } },
+    studentAttempts: [makeAttempt('a1', 'Q1', 'acerto', '2026-12-10T10:00:00.000Z')],
+    reasoningOverrides: { Q1: 'calculo' },
+    studiesMap: {},
+    simuladoAttempts: [],
+    cesgranrio14StudyMap: {},
+  };
+  const drive = await createMockDriveServer(remoteData, 2);
+  const baseStorage = createMemoryStorage();
+  let failOnKey = 'exam_intel_reasoning_overrides_v1';
+  const flakyStorage = {
+    getItem: (key: string) => baseStorage.getItem(key),
+    setItem: (key: string, value: string) => {
+      if (key === failOnKey) {
+        throw new Error('QuotaExceededError');
+      }
+      baseStorage.setItem(key, value);
+    },
+    removeItem: (key: string) => baseStorage.removeItem(key),
+  };
+
+  let local = createEmptyBackupDataPayload();
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 20,
+    defaultEnabled: false,
+    getAccessToken: () => 'token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+    },
+    fetchImpl: drive.fetchImpl,
+    storage: flakyStorage,
+  });
+
+  await engine.checkRemoteOnConnect();
+  const result = await engine.executeSafeRemoteRecovery();
+  assert.equal(result, null);
+  assert.equal(engine.getSnapshot().recoveryResult, null);
+  assert.ok(engine.getSnapshot().recoveryError?.includes('QuotaExceededError'));
+  // Previously written keys must have been rolled back
+  assert.equal(baseStorage.getItem('exam_intel_custom_questions_v1'), null);
+  assert.equal(baseStorage.getItem('exam_intel_performance_v1'), null);
+  assert.equal(baseStorage.getItem('exam_intel_student_attempts_v1'), null);
+  engine.dispose();
+});
+
