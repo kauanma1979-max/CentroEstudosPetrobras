@@ -28,6 +28,8 @@ import type {
   BackupDataPayload,
   DriveSelectedFileMetadata,
   DriveSyncStatus,
+  ManualUploadResult,
+  PendingManualUpload,
   PendingRemoteRecovery,
   PendingSyncConflict,
   SafeRecoveryStepProgress,
@@ -184,52 +186,52 @@ export function describeDriveSyncStatus(status: DriveSyncStatus): {
   switch (status) {
     case 'synced':
       return {
-        label: 'Sincronizado',
+        label: 'Equivalente ao Google Drive',
         description:
-          'Alterações confirmadas no Google Drive após nova leitura (GET) e validação de integridade SHA-256.',
+          'Dados locais e Google Drive equivalentes após leitura (GET) e validação SHA-256. O envio permanece exclusivamente manual.',
       };
     case 'saving':
       return {
-        label: 'Salvando',
+        label: 'Enviando manualmente',
         description:
-          'Verificando versão remota, enviando atualização via PATCH e revalidando SHA-256 no Google Drive.',
+          'Revalidando revisão e SHA-256 via GET, enviando atualização manual via PATCH no mesmo File ID e confirmando integridade.',
       };
     case 'pending':
       return {
-        label: 'Alterações pendentes',
+        label: 'Divergência identificada — ação manual necessária',
         description:
-          'Alterações locais detectadas e agrupadas na fila aguardando envio automático ao Google Drive.',
+          'Alterações salvas automaticamente no localStorage diferem do Google Drive. Nenhum envio automático será disparado.',
       };
     case 'offline':
       return {
-        label: 'Sem conexão',
+        label: 'Sem conexão (salvamento local ativo)',
         description:
-          'Alterações preservadas localmente. A sincronização será retomada automaticamente quando a conexão voltar.',
+          'Você pode continuar estudando normalmente. O progresso segue sendo salvo automaticamente no localStorage.',
       };
     case 'auth_expired':
       return {
-        label: 'Autorização expirada',
+        label: 'Autorização expirada (salvamento local ativo)',
         description:
-          'Reconecte sua conta Google para enviar as alterações pendentes preservadas na fila.',
+          'Renove a autorização Google quando desejar verificar ou enviar o backup manualmente. O progresso local está preservado.',
       };
     case 'conflict':
       return {
-        label: 'Conflito detectado',
+        label: 'Divergência identificada — ação manual necessária',
         description:
-          'Divergência entre os dados locais e o Google Drive. A sobrescrita foi bloqueada até a reconciliação.',
+          'Há diferença entre os dados locais e o Google Drive. Nenhum envio ou sobrescrita automática foi executado.',
       };
     case 'error':
       return {
-        label: 'Erro',
+        label: 'Erro na operação com o Drive',
         description:
-          'Falha na última tentativa de sincronização. Nenhum dado local foi apagado; você pode tentar novamente.',
+          'Falha na última operação com o Google Drive. Nenhum dado local foi apagado e o salvamento local permanece ativo.',
       };
     case 'disabled':
     default:
       return {
-        label: 'Aguardando ativação (homologação)',
+        label: 'Envio automático desativado (somente manual)',
         description:
-          'A sincronização automática está pronta e desativada por padrão até ativação explícita na homologação.',
+          'O Google Drive é a fonte principal. Leitura e validação são automáticas, o salvamento local é automático e o envio para a nuvem ocorre apenas por confirmação manual.',
       };
   }
 }
@@ -285,6 +287,11 @@ export class DriveAutoSyncEngine {
   private recoveryError: string | null = null;
   private recoveryResult: SafeRemoteRecoveryResult | null = null;
   private pendingConflict: PendingSyncConflict | null = null;
+  private pendingManualUpload: PendingManualUpload | null = null;
+  private manualUploadPreparing = false;
+  private manualUploadInProgress = false;
+  private manualUploadError: string | null = null;
+  private lastManualUploadResult: ManualUploadResult | null = null;
 
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private activePromise: Promise<AutoSyncStateSnapshot> | null = null;
@@ -293,21 +300,11 @@ export class DriveAutoSyncEngine {
   private networkListenersAttached = false;
   private disposed = false;
 
+  // Ao reconectar a rede, apenas atualiza o status exibido — NUNCA dispara envio automático.
   private readonly handleOnlineBound = () => {
     if (this.disposed) return;
-    if (
-      this.enabled &&
-      this.hasPendingChanges &&
-      !this.inFlight &&
-      !this.pendingConflict &&
-      !this.pendingRecovery
-    ) {
-      this.lastError = null;
-      this.lastErrorCode = null;
-      this.lastHttpStatus = null;
-      this.setStatus('pending');
-      this.scheduleDebouncedSync();
-    } else if (this.status === 'offline') {
+    this.clearDebounceTimer();
+    if (this.status === 'offline') {
       this.setStatus(this.computeRestingStatus());
     }
   };
@@ -315,9 +312,7 @@ export class DriveAutoSyncEngine {
   private readonly handleOfflineBound = () => {
     if (this.disposed) return;
     this.clearDebounceTimer();
-    if (this.enabled) {
-      this.setStatus('offline');
-    }
+    this.setStatus('offline');
   };
 
   constructor(options: AutoSyncEngineOptions) {
@@ -342,28 +337,19 @@ export class DriveAutoSyncEngine {
     this.knownRemote = persistedMeta.knownRemote;
     this.lastSyncedAt = persistedMeta.lastSyncedAt;
 
-    // Por segurança (Etapa 2, item 12), inicia desativada por padrão até ativação explícita.
-    this.enabled = loadPersistedEnabled(
-      this.storage,
-      options.defaultEnabled ?? false
-    );
-    this.status = this.enabled ? 'pending' : 'disabled';
+    // Regra oficial: envio ao Google Drive é exclusivamente manual (desativa qualquer flag antiga salva).
+    const previouslyPersisted = loadPersistedEnabled(this.storage, false);
+    if (previouslyPersisted) {
+      savePersistedEnabled(this.storage, false);
+    }
+    this.enabled = false;
+    this.status = 'disabled';
+    this.hasPendingChanges = false;
 
     const initialData = sanitizeBackupDataForDrive(
       this.getLocalData() ?? createEmptyBackupDataPayload()
     );
     this.localRecordsCount = summarizeBackupData(initialData).totalItemsCount;
-    if (!this.enabled) {
-      this.hasPendingChanges = false;
-    } else {
-      this.status = this.isOnlineFn()
-        ? this.getAccessToken()
-          ? this.knownRemote
-            ? 'pending'
-            : 'pending'
-          : 'auth_expired'
-        : 'offline';
-    }
   }
 
   attachNetworkListeners(): void {
@@ -402,13 +388,14 @@ export class DriveAutoSyncEngine {
     const meta = describeDriveSyncStatus(this.status);
 
     return {
-      enabled: this.enabled,
+      enabled: false,
+      autoUploadMode: 'manual_only',
       status: this.status,
       statusLabel: meta.label,
       statusDescription: meta.description,
       hasPendingChanges: this.hasPendingChanges,
       inFlight: this.inFlight,
-      queuedResyncAfterFlight: this.queuedResyncAfterFlight,
+      queuedResyncAfterFlight: false,
       lastSyncedAt: this.lastSyncedAt,
       lastAttemptAt: this.lastAttemptAt,
       lastError: this.lastError,
@@ -428,6 +415,11 @@ export class DriveAutoSyncEngine {
       recoveryError: this.recoveryError,
       recoveryResult: this.recoveryResult,
       pendingConflict: this.pendingConflict,
+      pendingManualUpload: this.pendingManualUpload,
+      manualUploadPreparing: this.manualUploadPreparing,
+      manualUploadInProgress: this.manualUploadInProgress,
+      manualUploadError: this.manualUploadError,
+      lastManualUploadResult: this.lastManualUploadResult,
       debounceMs: this.debounceMs,
     };
   }
@@ -453,19 +445,18 @@ export class DriveAutoSyncEngine {
   }
 
   private computeRestingStatus(): DriveSyncStatus {
-    if (!this.enabled) return 'disabled';
     if (this.pendingConflict || this.pendingRecovery) return 'conflict';
     if (!this.isOnlineFn()) return 'offline';
-    if (!this.getAccessToken()) return 'auth_expired';
-    if (this.hasPendingChanges) return 'pending';
+    if (!this.knownRemote) return 'disabled';
     if (
-      this.knownRemote &&
       this.localDataSha256 &&
-      this.knownRemote.dataSha256 === this.localDataSha256
+      this.knownRemote.dataSha256 === this.localDataSha256 &&
+      !this.hasPendingChanges
     ) {
       return 'synced';
     }
-    return 'pending';
+    if (this.hasPendingChanges) return 'pending';
+    return 'disabled';
   }
 
   private persistMeta(): void {
@@ -553,9 +544,7 @@ export class DriveAutoSyncEngine {
     ) {
       this.hasPendingChanges = false;
       this.lastSyncedAt = verifiedAt;
-      if (this.enabled) {
-        this.status = 'synced';
-      }
+      this.status = 'synced';
     }
     this.persistMeta();
     this.emit();
@@ -678,7 +667,7 @@ export class DriveAutoSyncEngine {
       this.lastSyncedData = remoteData;
       this.lastSyncedAt = verifiedAt;
       this.persistMeta();
-      this.setStatus(this.enabled ? 'synced' : 'disabled');
+      this.setStatus('synced');
       return this.getSnapshot();
     }
 
@@ -742,12 +731,9 @@ export class DriveAutoSyncEngine {
       };
       this.persistMeta();
       this.hasPendingChanges = true;
-      if (this.enabled && input.schedulePushIfLocalOnly !== false) {
-        this.setStatus('pending');
-        this.scheduleDebouncedSync();
-      } else {
-        this.setStatus(this.enabled ? 'pending' : 'disabled');
-      }
+      // NUNCA agenda envio automático quando local possui dados e o Drive está vazio.
+      this.clearDebounceTimer();
+      this.setStatus('pending');
       return this.getSnapshot();
     }
 
@@ -794,49 +780,26 @@ export class DriveAutoSyncEngine {
   }
 
   /**
-   * Ativa ou desativa a sincronização automática explicitamente.
+   * Mantido por compatibilidade de assinatura, porém o envio automático para o Google Drive
+   * está permanentemente desativado. Toda gravação exige ação e confirmação manual explícita.
    */
-  setEnabled(enabled: boolean): void {
-    this.enabled = enabled;
-    savePersistedEnabled(this.storage, enabled);
-    if (!enabled) {
-      this.clearDebounceTimer();
-      this.lastError = null;
-      this.lastErrorCode = null;
-      this.lastHttpStatus = null;
-      this.setStatus('disabled');
-      return;
-    }
-
-    if (this.pendingConflict || this.pendingRecovery) {
-      this.setStatus('conflict');
-      return;
-    }
-    if (!this.isOnlineFn()) {
-      this.setStatus('offline');
-      return;
-    }
-    if (!this.getAccessToken()) {
-      this.setStatus('auth_expired');
-      return;
-    }
-    if (this.hasPendingChanges) {
-      this.setStatus('pending');
-      this.scheduleDebouncedSync();
-      return;
-    }
+  setEnabled(_enabled: boolean): void {
+    this.enabled = false;
+    savePersistedEnabled(this.storage, false);
+    this.clearDebounceTimer();
+    this.queuedResyncAfterFlight = false;
     this.setStatus(this.computeRestingStatus());
   }
 
   /**
-   * Ativa a sincronização automática após a recuperação concluída executando
-   * primeiro uma verificação somente leitura (GET) para confirmar equivalência
-   * sem disparar PATCH desnecessário.
+   * Executa verificação somente leitura (GET) após a recuperação concluída para confirmar
+   * equivalência com o Google Drive, mantendo o envio automático desativado (somente manual).
    */
   async enableAutoSyncAfterRecovery(): Promise<AutoSyncStateSnapshot> {
-    this.enabled = true;
-    savePersistedEnabled(this.storage, true);
+    this.enabled = false;
+    savePersistedEnabled(this.storage, false);
     this.clearDebounceTimer();
+    this.queuedResyncAfterFlight = false;
     this.hasPendingChanges = false;
     this.emit();
 
@@ -863,6 +826,9 @@ export class DriveAutoSyncEngine {
       this.recoveryError = null;
       this.recoveryResult = null;
       this.pendingConflict = null;
+      this.pendingManualUpload = null;
+      this.manualUploadError = null;
+      this.lastManualUploadResult = null;
       this.persistMeta();
     }
     this.lastError = null;
@@ -873,22 +839,24 @@ export class DriveAutoSyncEngine {
 
   notifyAuthDisconnected(): void {
     this.clearDebounceTimer();
-    if (this.enabled) {
+    this.pendingManualUpload = null;
+    if (this.knownRemote || this.hasPendingChanges) {
       this.setStatus('auth_expired');
     } else {
       this.emit();
     }
   }
 
+  /**
+   * Ao conectar OAuth, executa exclusivamente verificação somente leitura (GET).
+   * Nunca dispara PATCH ou POST automático.
+   */
   async notifyAuthConnected(): Promise<AutoSyncStateSnapshot> {
     if (this.disposed) return this.getSnapshot();
     const authCheck = this.isAuthorizedFileLinked();
     if (!authCheck.ok) {
       this.emit();
       return this.getSnapshot();
-    }
-    if (this.enabled && this.hasPendingChanges && !this.pendingConflict && !this.pendingRecovery) {
-      return this.flushNow();
     }
     return this.checkRemoteOnConnect();
   }
@@ -934,55 +902,36 @@ export class DriveAutoSyncEngine {
       this.hasPendingChanges = false;
       this.queuedResyncAfterFlight = false;
       this.clearDebounceTimer();
-      this.setStatus(this.enabled ? 'synced' : 'disabled');
+      this.setStatus('synced');
       return false;
     }
 
+    // Registra divergência local salva no localStorage, mas NUNCA agenda PATCH/POST automático.
     this.hasPendingChanges = true;
+    this.queuedResyncAfterFlight = false;
+    this.pendingManualUpload = null;
+    this.clearDebounceTimer();
     this.lastError = null;
     this.lastErrorCode = null;
     this.lastHttpStatus = null;
-
-    if (this.inFlight) {
-      this.queuedResyncAfterFlight = true;
-      this.emit();
-      return true;
-    }
-
-    if (!this.enabled) {
-      this.setStatus('disabled');
-      return false;
-    }
 
     if (this.pendingConflict || this.pendingRecovery) {
       this.setStatus('conflict');
       return false;
     }
 
-    if (!this.isOnlineFn()) {
-      this.clearDebounceTimer();
-      this.setStatus('offline');
-      return true;
+    if (!this.knownRemote) {
+      this.setStatus('disabled');
+      return false;
     }
 
-    if (!this.getAccessToken()) {
-      this.clearDebounceTimer();
-      this.setStatus('auth_expired');
-      return true;
+    if (!this.isOnlineFn()) {
+      this.setStatus('offline');
+      return false;
     }
 
     this.setStatus('pending');
-    this.scheduleDebouncedSync();
-    return true;
-  }
-
-  private scheduleDebouncedSync(): void {
-    this.clearDebounceTimer();
-    if (this.disposed || !this.enabled) return;
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      void this.flushNow();
-    }, this.debounceMs);
+    return false;
   }
 
   /**
@@ -1069,7 +1018,7 @@ export class DriveAutoSyncEngine {
         modifiedTime: remote.metadata.modifiedTime ?? null,
         rawParsedRoot: remote.parsedJson as Record<string, unknown>,
         verifiedAt,
-        schedulePushIfLocalOnly: true,
+        schedulePushIfLocalOnly: false,
       });
     } catch (err) {
       this.handleSyncError(err, false);
@@ -1078,16 +1027,19 @@ export class DriveAutoSyncEngine {
   }
 
   /**
-   * Executa imediatamente a fila de sincronização (respeitando single-flight).
+   * Executa envio manual ao Google Drive (respeitando single-flight).
+   * Bloqueia imediatamente qualquer chamada sem confirmação manual explícita (`manualConfirmed: true`).
    */
-  async flushNow(options?: { forceEvenIfDisabled?: boolean }): Promise<AutoSyncStateSnapshot> {
+  async flushNow(options?: {
+    forceEvenIfDisabled?: boolean;
+    manualConfirmed?: boolean;
+  }): Promise<AutoSyncStateSnapshot> {
     this.clearDebounceTimer();
     if (this.disposed) return this.getSnapshot();
-    if (!this.enabled && !options?.forceEvenIfDisabled) {
+    if (options?.manualConfirmed !== true) {
       return this.getSnapshot();
     }
     if (this.inFlight && this.activePromise) {
-      this.queuedResyncAfterFlight = true;
       return this.activePromise;
     }
 
@@ -1195,7 +1147,7 @@ export class DriveAutoSyncEngine {
           modifiedTime: beforeRemote.metadata.modifiedTime ?? null,
           completedAt: verifiedAt,
         });
-        this.setStatus(this.enabled ? 'synced' : 'disabled');
+        this.setStatus('synced');
         return this.getSnapshot();
       }
 
@@ -1360,13 +1312,14 @@ export class DriveAutoSyncEngine {
       this.localDataSha256 = latestLocalSha;
       this.localRecordsCount = summarizeBackupData(latestLocal).totalItemsCount;
 
-      if (this.queuedResyncAfterFlight || latestLocalSha !== writtenDataSha256) {
+      if (latestLocalSha !== writtenDataSha256) {
         this.hasPendingChanges = true;
-        this.queuedResyncAfterFlight = true;
+        this.queuedResyncAfterFlight = false;
         this.setStatus('pending');
       } else {
         this.hasPendingChanges = false;
-        this.setStatus(this.enabled ? 'synced' : 'disabled');
+        this.queuedResyncAfterFlight = false;
+        this.setStatus('synced');
       }
       return this.getSnapshot();
     } catch (err) {
@@ -1374,22 +1327,402 @@ export class DriveAutoSyncEngine {
       return this.getSnapshot();
     } finally {
       this.inFlight = false;
-      const shouldDrain =
-        !this.disposed &&
-        this.enabled &&
-        this.queuedResyncAfterFlight &&
-        this.hasPendingChanges &&
-        !this.pendingConflict &&
-        !this.pendingRecovery &&
-        this.status !== 'offline' &&
-        this.status !== 'auth_expired' &&
-        this.status !== 'error';
-      if (shouldDrain) {
-        this.queuedResyncAfterFlight = false;
-        void this.flushNow();
-      } else {
-        this.emit();
+      this.queuedResyncAfterFlight = false;
+      this.emit();
+    }
+  }
+
+  /**
+   * Etapa 1 do envio manual seguro (somente leitura GET):
+   * - Realiza nova leitura GET do arquivo remoto oficial.
+   * - Confere File ID, nome oficial, schema v1, revisão e SHA-256.
+   * - Guarda cópia completa em memória do conteúdo remoto anterior.
+   * - Calcula o resumo das diferenças nas 7 estruturas oficiais para exibição e confirmação explícita.
+   */
+  async prepareManualUpload(): Promise<PendingManualUpload | null> {
+    if (this.disposed || this.manualUploadPreparing || this.manualUploadInProgress || this.inFlight) {
+      return this.pendingManualUpload;
+    }
+
+    const authFile = this.isAuthorizedFileLinked();
+    if (!authFile.ok || !authFile.file) {
+      this.manualUploadError = authFile.reason ?? 'Arquivo oficial não vinculado.';
+      this.emit();
+      return null;
+    }
+
+    if (!this.isOnlineFn()) {
+      this.manualUploadError =
+        'Sem conexão com a internet para consultar o Google Drive antes do envio manual.';
+      this.setStatus('offline');
+      return null;
+    }
+
+    const token = this.getAccessToken();
+    if (!token) {
+      this.onAuthExpired?.();
+      this.manualUploadError =
+        'Autorização Google ausente ou expirada. Renove a autorização antes de preparar o envio manual.';
+      this.setStatus('auth_expired');
+      return null;
+    }
+
+    this.manualUploadPreparing = true;
+    this.manualUploadError = null;
+    this.pendingManualUpload = null;
+    this.lastAttemptAt = this.nowFn().toISOString();
+    this.emit();
+
+    try {
+      const remote = await readOfficialBackupFromDrive(authFile.file.fileId, token, {
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+        fetchImpl: this.fetchImpl,
+      });
+
+      if (remote.metadata.id !== this.authorizedFileId) {
+        throw new DriveApiError(
+          'UNAUTHORIZED_FILE_ID',
+          `File ID remoto ("${remote.metadata.id}") diverge do oficial (${this.authorizedFileId}).`
+        );
       }
+      if (remote.metadata.name !== OFFICIAL_BACKUP_FILENAME) {
+        throw new DriveApiError(
+          'INVALID_FILENAME',
+          `Nome remoto ("${remote.metadata.name}") diverge do oficial "${OFFICIAL_BACKUP_FILENAME}".`
+        );
+      }
+
+      const remoteRawSha256 = await computeSha256Hex(remote.rawText);
+      const validation = await validateAndSummarizeBackup({
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        rawJsonText: remote.rawText,
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+      });
+
+      const remoteCleanData = sanitizeBackupDataForDrive(validation.envelope.data);
+      const localSnapshot = sanitizeBackupDataForDrive(this.getLocalData());
+      const localDataSha256 = await computeBackupDataSha256(localSnapshot);
+      const localSummary = summarizeBackupData(localSnapshot);
+      const preparedAt = this.nowFn().toISOString();
+
+      this.localDataSha256 = localDataSha256;
+      this.localRecordsCount = localSummary.totalItemsCount;
+
+      if (localDataSha256 === validation.computedSha256) {
+        this.knownRemote = {
+          fileId: remote.metadata.id,
+          fileName: remote.metadata.name,
+          revision: validation.envelope.revision,
+          dataSha256: validation.computedSha256,
+          rawSha256: remoteRawSha256,
+          modifiedTime: remote.metadata.modifiedTime ?? null,
+          totalRemoteRecords: validation.summary.totalItemsCount,
+          verifiedAt: preparedAt,
+        };
+        this.lastSyncedData = localSnapshot;
+        this.lastSyncedAt = preparedAt;
+        this.hasPendingChanges = false;
+        this.pendingConflict = null;
+        this.pendingRecovery = null;
+        this.pendingManualUpload = null;
+        this.persistMeta();
+        this.setStatus('synced');
+        return null;
+      }
+
+      const remoteChangedSinceBaseline =
+        this.knownRemote !== null &&
+        (validation.envelope.revision !== this.knownRemote.revision ||
+          validation.computedSha256 !== this.knownRemote.dataSha256);
+      const remoteHasRecordsWithoutBaseline =
+        this.knownRemote === null && validation.summary.totalItemsCount > 0;
+      const remoteHasRecords = validation.summary.totalItemsCount > 0;
+
+      const isRemoteNewerOrDivergent =
+        remoteChangedSinceBaseline || remoteHasRecordsWithoutBaseline || remoteHasRecords;
+
+      let divergenceReason: string | null = null;
+      if (remoteChangedSinceBaseline) {
+        divergenceReason = `O arquivo no Google Drive mudou desde a última verificação (revisão ${this.knownRemote?.revision ?? 0} → ${validation.envelope.revision}). Confirme explicitamente que deseja substituir a versão remota.`;
+      } else if (remoteHasRecords) {
+        divergenceReason = `O Google Drive contém ${validation.summary.totalItemsCount} registro(s) (revisão ${validation.envelope.revision}). Uma cópia completa em memória será preservada antes da gravação manual.`;
+      }
+
+      const pending: PendingManualUpload = {
+        fileId: remote.metadata.id,
+        fileName: remote.metadata.name,
+        preparedAt,
+        remoteRevision: validation.envelope.revision,
+        remoteModifiedTime: remote.metadata.modifiedTime ?? null,
+        remoteSha256Status: validation.sha256Status,
+        remoteDataSha256: validation.computedSha256,
+        remoteRawSha256,
+        previousRemoteRawText: remote.rawText,
+        remoteSummary: validation.summary,
+        localDataSha256,
+        localSummary,
+        structureRows: buildRecoveryStructureDiffRows(localSnapshot, remoteCleanData),
+        isRemoteNewerOrDivergent,
+        divergenceReason,
+      };
+
+      this.pendingManualUpload = pending;
+      this.emit();
+      return pending;
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Falha ao consultar o Google Drive para preparar o envio manual.';
+      this.manualUploadError = message;
+      this.handleSyncError(err, this.hasPendingChanges);
+      return null;
+    } finally {
+      this.manualUploadPreparing = false;
+      this.emit();
+    }
+  }
+
+  cancelManualUpload(): void {
+    this.pendingManualUpload = null;
+    this.manualUploadError = null;
+    this.emit();
+  }
+
+  /**
+   * Etapa 2 do envio manual seguro (PATCH ?uploadType=media no mesmo File ID):
+   * - Exige pré-visualização ativa (`prepareManualUpload()`).
+   * - Exige confirmação explícita de sobrescrita quando o Drive contém dados ou versão mais recente.
+   * - Faz nova leitura GET imediata para garantir que revisão e SHA-256 não mudaram durante a confirmação.
+   * - Mantém cópia integral do JSON remoto anterior em memória no resultado retornado.
+   * - Valida o arquivo novamente via GET independente + SHA-256 após o PATCH.
+   */
+  async confirmManualUpload(options: {
+    expectedRemoteRevision: number;
+    expectedRemoteDataSha256: string;
+    acknowledgeRemoteOverwrite?: boolean;
+  }): Promise<ManualUploadResult | null> {
+    if (this.disposed || this.manualUploadInProgress || this.inFlight) {
+      return null;
+    }
+
+    const pending = this.pendingManualUpload;
+    if (!pending) {
+      this.manualUploadError =
+        'Prepare e revise as diferenças antes de confirmar o envio manual ao Google Drive.';
+      this.emit();
+      return null;
+    }
+
+    if (
+      pending.remoteRevision !== options.expectedRemoteRevision ||
+      pending.remoteDataSha256 !== options.expectedRemoteDataSha256
+    ) {
+      this.manualUploadError =
+        'A revisão ou o SHA-256 informado não corresponde à pré-visualização atual. Revise novamente antes de enviar.';
+      this.emit();
+      return null;
+    }
+
+    if (pending.isRemoteNewerOrDivergent && !options.acknowledgeRemoteOverwrite) {
+      this.manualUploadError =
+        'Confirme explicitamente a substituição do conteúdo existente no Google Drive antes de gravar.';
+      this.emit();
+      return null;
+    }
+
+    const authFile = this.isAuthorizedFileLinked();
+    if (!authFile.ok || !authFile.file) {
+      this.manualUploadError = authFile.reason ?? 'Arquivo oficial não vinculado.';
+      this.emit();
+      return null;
+    }
+
+    if (!this.isOnlineFn()) {
+      this.manualUploadError = 'Sem conexão com a internet. Nenhum dado foi enviado ao Drive.';
+      this.setStatus('offline');
+      return null;
+    }
+
+    const token = this.getAccessToken();
+    if (!token) {
+      this.onAuthExpired?.();
+      this.manualUploadError =
+        'Autorização Google ausente ou expirada. Renove a autorização antes de confirmar o envio.';
+      this.setStatus('auth_expired');
+      return null;
+    }
+
+    this.inFlight = true;
+    this.manualUploadInProgress = true;
+    this.manualUploadError = null;
+    this.lastAttemptAt = this.nowFn().toISOString();
+    this.setStatus('saving');
+
+    try {
+      // 1. Releitura GET imediatamente antes do PATCH para impedir sobrescrita silenciosa de versão mais recente
+      const freshRemote = await readOfficialBackupFromDrive(authFile.file.fileId, token, {
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+        fetchImpl: this.fetchImpl,
+      });
+
+      if (freshRemote.metadata.id !== this.authorizedFileId) {
+        throw new DriveApiError(
+          'UNAUTHORIZED_FILE_ID',
+          `File ID remoto ("${freshRemote.metadata.id}") diverge do oficial (${this.authorizedFileId}).`
+        );
+      }
+      if (freshRemote.metadata.name !== OFFICIAL_BACKUP_FILENAME) {
+        throw new DriveApiError(
+          'INVALID_FILENAME',
+          `Nome remoto ("${freshRemote.metadata.name}") diverge do oficial "${OFFICIAL_BACKUP_FILENAME}".`
+        );
+      }
+
+      const freshRawSha256 = await computeSha256Hex(freshRemote.rawText);
+      const freshValidation = await validateAndSummarizeBackup({
+        fileId: freshRemote.metadata.id,
+        fileName: freshRemote.metadata.name,
+        rawJsonText: freshRemote.rawText,
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+      });
+
+      if (
+        freshValidation.envelope.revision !== options.expectedRemoteRevision ||
+        freshValidation.computedSha256 !== options.expectedRemoteDataSha256
+      ) {
+        this.pendingManualUpload = null;
+        this.manualUploadError = `O arquivo no Google Drive foi atualizado por outra sessão durante a confirmação (revisão ${options.expectedRemoteRevision} → ${freshValidation.envelope.revision}). O envio foi cancelado sem sobrescrever. Prepare o envio novamente para revisar as novas diferenças.`;
+        this.setStatus('conflict');
+        return null;
+      }
+
+      // 2. Preserva cópia integral dos dados anteriores em memória antes do PATCH
+      const previousRemoteRawText = freshRemote.rawText;
+      const previousRemoteRawSha256 = freshRawSha256;
+      const previousRemoteDataSha256 = freshValidation.computedSha256;
+      const revisionBefore = freshValidation.envelope.revision;
+      const remoteRecordsBefore = freshValidation.summary.totalItemsCount;
+
+      // 3. Gera envelope oficial v1 validado mantendo o mesmo File ID
+      const localSnapshot = sanitizeBackupDataForDrive(this.getLocalData());
+      const built = await buildOfficialBackupEnvelopeV1({
+        fileId: this.authorizedFileId,
+        fileName: OFFICIAL_BACKUP_FILENAME,
+        data: localSnapshot,
+        previousRevision: revisionBefore,
+        installationId: this.installationId,
+        nowIso: this.nowFn().toISOString(),
+        existingRemoteRoot: freshRemote.parsedJson as Record<string, unknown>,
+      });
+
+      // 4. PATCH exclusivo no conteúdo do arquivo existente (NUNCA POST)
+      await updateDriveFileContentOnly(this.authorizedFileId, built.rawJsonText, token, {
+        fetchImpl: this.fetchImpl,
+      });
+
+      // 5. Releitura independente pós-gravação (GET) + validação de File ID, nome e SHA-256
+      const afterRemote = await readOfficialBackupFromDrive(this.authorizedFileId, token, {
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+        fetchImpl: this.fetchImpl,
+      });
+
+      if (
+        afterRemote.metadata.id !== this.authorizedFileId ||
+        afterRemote.metadata.name !== OFFICIAL_BACKUP_FILENAME
+      ) {
+        throw new DriveApiError(
+          'INTEGRITY_MISMATCH',
+          `Divergência de identidade após gravação manual (${afterRemote.metadata.id} / ${afterRemote.metadata.name}).`
+        );
+      }
+
+      const afterRawSha256 = await computeSha256Hex(afterRemote.rawText);
+      const afterValidation = await validateAndSummarizeBackup({
+        fileId: afterRemote.metadata.id,
+        fileName: afterRemote.metadata.name,
+        rawJsonText: afterRemote.rawText,
+        expectedFileName: OFFICIAL_BACKUP_FILENAME,
+      });
+
+      if (
+        afterRawSha256 !== built.rawSha256 ||
+        !afterValidation.valid ||
+        afterValidation.sha256Status !== 'verified' ||
+        afterValidation.computedSha256 !== built.dataSha256
+      ) {
+        throw new DriveApiError(
+          'INTEGRITY_MISMATCH',
+          'Falha na verificação SHA-256 após releitura independente do Google Drive. Cópia anterior preservada em memória.'
+        );
+      }
+
+      const completedAt = this.nowFn().toISOString();
+      this.knownRemote = {
+        fileId: afterRemote.metadata.id,
+        fileName: afterRemote.metadata.name,
+        revision: afterValidation.envelope.revision,
+        dataSha256: afterValidation.computedSha256,
+        rawSha256: afterRawSha256,
+        modifiedTime: afterRemote.metadata.modifiedTime ?? null,
+        totalRemoteRecords: afterValidation.summary.totalItemsCount,
+        verifiedAt: completedAt,
+      };
+      this.lastSyncedData = built.sanitizedData;
+      this.lastSyncedAt = completedAt;
+      this.localDataSha256 = built.dataSha256;
+      this.lastObservedLocalSha256 = built.dataSha256;
+      this.localRecordsCount = summarizeBackupData(built.sanitizedData).totalItemsCount;
+      this.hasPendingChanges = false;
+      this.pendingConflict = null;
+      this.pendingRecovery = null;
+      this.pendingManualUpload = null;
+      this.persistMeta();
+
+      const result: ManualUploadResult = {
+        fileId: afterRemote.metadata.id,
+        fileName: afterRemote.metadata.name,
+        completedAt,
+        revisionBefore,
+        revisionAfter: afterValidation.envelope.revision,
+        previousRemoteRawSha256,
+        previousRemoteDataSha256,
+        previousRemoteRawText,
+        newDataSha256: afterValidation.computedSha256,
+        newRawSha256: afterRawSha256,
+        remoteModifiedTime: afterRemote.metadata.modifiedTime ?? null,
+        remoteRecordsBefore,
+        remoteRecordsAfter: afterValidation.summary.totalItemsCount,
+        localRecordsCount: this.localRecordsCount,
+        postCreated: false,
+        manualConfirmed: true,
+        postWriteGetVerified: true,
+      };
+      this.lastManualUploadResult = result;
+
+      this.onRemoteVerified?.({
+        kind: 'sync_write',
+        fileId: afterRemote.metadata.id,
+        fileName: afterRemote.metadata.name,
+        modifiedTime: afterRemote.metadata.modifiedTime ?? null,
+        completedAt,
+      });
+
+      this.setStatus('synced');
+      return result;
+    } catch (err) {
+      this.manualUploadError =
+        err instanceof Error
+          ? err.message
+          : 'Falha durante o envio manual para o Google Drive. Cópia anterior preservada em memória.';
+      this.handleSyncError(err, true);
+      return null;
+    } finally {
+      this.inFlight = false;
+      this.manualUploadInProgress = false;
+      this.queuedResyncAfterFlight = false;
+      this.emit();
     }
   }
 
@@ -1740,7 +2073,7 @@ export class DriveAutoSyncEngine {
         steps: this.recoverySteps.map((step) => ({ ...step })),
       };
       this.recoveryResult = result;
-      this.setStatus(this.enabled ? 'synced' : 'disabled');
+      this.setStatus('synced');
       return result;
     } catch (err) {
       rollbackLocal();
@@ -1814,11 +2147,11 @@ export class DriveAutoSyncEngine {
     if (!this.hasPendingChanges) {
       this.lastSyncedAt = this.nowFn().toISOString();
       this.persistMeta();
-      this.setStatus(this.enabled ? 'synced' : 'disabled');
+      this.setStatus('synced');
       return this.getSnapshot();
     }
 
-    return this.flushNow({ forceEvenIfDisabled: true });
+    return this.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   }
 
   /**
@@ -1849,7 +2182,7 @@ export class DriveAutoSyncEngine {
     this.persistMeta();
 
     this.applyDataWithoutLoop(conflict.remoteData, conflict.remoteDataSha256);
-    this.setStatus(this.enabled ? 'synced' : 'disabled');
+    this.setStatus('synced');
     return this.getSnapshot();
   }
 
@@ -1876,6 +2209,6 @@ export class DriveAutoSyncEngine {
     this.hasPendingChanges = true;
     this.persistMeta();
 
-    return this.flushNow({ forceEvenIfDisabled: true });
+    return this.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   }
 }

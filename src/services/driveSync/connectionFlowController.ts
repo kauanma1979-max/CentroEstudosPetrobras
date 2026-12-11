@@ -138,7 +138,7 @@ export function describeDriveFlowState(state: DriveFlowState): string {
     case 'RECOVERY_REQUIRED':
       return 'Recuperação segura disponível';
     case 'CONFLICT_REQUIRES_ACTION':
-      return 'Ação necessária (divergência)';
+      return 'Divergência identificada — ação manual necessária';
     case 'SYNCHRONIZED':
       return 'Sincronização pronta';
     case 'AUTH_REQUIRED':
@@ -697,42 +697,49 @@ export class DriveConnectionFlowController {
     ) {
       this.localRecordsCount = syncSnap.localRecordsCount;
       this.remoteRecordsCount = syncSnap.knownRemote.totalRemoteRecords;
+      this.remoteRevision = syncSnap.knownRemote.revision;
       this.localOnlyPendingUpload = false;
       this.error = null;
       this.updateStep(
         'compare_local_remote',
         'done',
-        `${syncSnap.localRecordsCount} registro(s) locais equivalentes ao Drive.`
+        `${syncSnap.localRecordsCount} registro(s) locais equivalentes ao Drive (rev. ${syncSnap.knownRemote.revision}).`
       );
       this.updateStep(
         'sync_ready',
         'done',
-        syncSnap.enabled
-          ? 'Sincronização automática ativa e pronta.'
-          : 'Dados equivalentes. Sincronização automática permanece desativada até ativação manual.'
+        'Dados equivalentes ao Drive. Envio para a nuvem exclusivamente manual.'
       );
       this.state = 'SYNCHRONIZED';
       this.headline = SYNCHRONIZED_HEADLINE;
-      this.detail = syncSnap.enabled
-        ? 'A sincronização automática segue ativa monitorando as 7 estruturas oficiais.'
-        : 'Nenhuma gravação automática será feita enquanto a sincronização automática estiver desativada.';
+      this.detail =
+        'Leitura e verificação automáticas concluídas. O salvamento local segue ativo no navegador e qualquer envio ao Google Drive ocorre somente mediante confirmação manual.';
       this.refreshComparativeAuditFromCache();
       this.emit();
     } else if (
       this.state === 'SYNCHRONIZED' &&
-      this.steps.some((s) => s.id === 'sync_ready')
+      syncSnap.hasPendingChanges &&
+      syncSnap.knownRemote
     ) {
-      const expectedDetail = syncSnap.enabled
-        ? 'Sincronização automática ativa e pronta.'
-        : 'Dados equivalentes. Sincronização automática permanece desativada até ativação manual.';
-      const current = this.steps.find((s) => s.id === 'sync_ready');
-      if (current && current.detail !== expectedDetail) {
-        this.updateStep('sync_ready', 'done', expectedDetail);
-        this.detail = syncSnap.enabled
-          ? 'A sincronização automática segue ativa monitorando as 7 estruturas oficiais.'
-          : 'A validação foi concluída. Você pode ativar a sincronização automática abaixo quando desejar.';
-        this.emit();
-      }
+      this.localRecordsCount = syncSnap.localRecordsCount;
+      this.remoteRecordsCount = syncSnap.knownRemote.totalRemoteRecords;
+      this.localOnlyPendingUpload = syncSnap.knownRemote.totalRemoteRecords === 0;
+      this.error = null;
+      this.updateStep(
+        'compare_local_remote',
+        'attention',
+        `Dados locais: ${syncSnap.localRecordsCount} registro(s) × Google Drive: ${syncSnap.knownRemote.totalRemoteRecords} registro(s).`
+      );
+      this.updateStep(
+        'sync_ready',
+        'attention',
+        'Alterações salvas localmente no navegador. Nenhum envio automático será disparado.'
+      );
+      this.state = 'CONFLICT_REQUIRES_ACTION';
+      this.headline = 'Divergência identificada — ação manual necessária';
+      this.detail = `Dados locais: ${syncSnap.localRecordsCount} registro(s) preservados no localStorage. Dados no Google Drive: ${syncSnap.knownRemote.totalRemoteRecords} registro(s) mantidos sem alterações. Use o envio manual quando desejar gravar na nuvem.`;
+      this.refreshComparativeAuditFromCache();
+      this.emit();
     }
   }
 
@@ -1152,13 +1159,11 @@ export class DriveConnectionFlowController {
         this.updateStep(
           'sync_ready',
           'done',
-          syncSnap.enabled
-            ? 'Recuperação concluída. Sincronização automática ativa e pronta.'
-            : 'Recuperação concluída sem gravar no Drive. Sincronização automática pronta para ativação manual.'
+          'Recuperação concluída sem gravar no Drive. Envio para a nuvem permanece exclusivamente manual.'
         );
         this.state = 'SYNCHRONIZED';
         this.headline = SYNCHRONIZED_HEADLINE;
-        this.detail = `Recuperação segura concluída (${recoveryOutcome.totalLocalRecordsBefore} → ${recoveryOutcome.totalLocalRecordsAfter} registro(s), 0 PATCH / 0 POST).`;
+        this.detail = `Recuperação segura concluída (${recoveryOutcome.totalLocalRecordsBefore} → ${recoveryOutcome.totalLocalRecordsAfter} registro(s), 0 PATCH / 0 POST). O salvamento local segue automático e qualquer envio ao Google Drive exige confirmação manual.`;
         this.refreshComparativeAuditFromCache();
         this.emit();
         return;
@@ -2057,15 +2062,12 @@ export class DriveConnectionFlowController {
       this.updateStep(
         'sync_ready',
         'done',
-        syncSnap.enabled
-          ? 'Sincronização automática ativa e pronta.'
-          : 'Dados equivalentes. Sincronização automática permanece desativada até ativação manual.'
+        'Dados equivalentes ao Drive. Envio para a nuvem exclusivamente manual.'
       );
       this.state = 'SYNCHRONIZED';
       this.headline = SYNCHRONIZED_HEADLINE;
-      this.detail = syncSnap.enabled
-        ? 'A sincronização automática segue ativa monitorando as 7 estruturas oficiais.'
-        : 'A validação foi concluída sem gravar no Drive. Você pode ativar a sincronização automática quando desejar.';
+      this.detail =
+        'Leitura e verificação automáticas concluídas (0 PATCH / 0 POST). O salvamento local segue ativo no navegador e qualquer envio ao Google Drive ocorre somente mediante confirmação manual.';
       this.emit();
       return;
     }
@@ -2091,19 +2093,10 @@ export class DriveConnectionFlowController {
       return;
     }
 
-    // CASO 3: Dados locais e remotos divergentes (ou somente locais com Drive vazio)
+    // CASO 3: Dados locais e remotos divergentes (Drive principal — não é erro, ação manual necessária)
     if (syncSnap.pendingConflict) {
       this.localOnlyPendingUpload = false;
-      this.error = {
-        code: 'DATA_CONFLICT',
-        stage: 'Comparação local × Google Drive',
-        message: syncSnap.pendingConflict.reason,
-        guidance:
-          'Nenhuma versão foi sobrescrita automaticamente. Revise as opções de reconciliação no card 3.',
-        canRetry: false,
-        requiresReauth: false,
-        requiresPicker: false,
-      };
+      this.error = null;
       this.updateStep(
         'compare_local_remote',
         'attention',
@@ -2112,41 +2105,31 @@ export class DriveConnectionFlowController {
       this.updateStep(
         'sync_ready',
         'attention',
-        'Escolha como reconciliar as alterações sem descartar registros.'
+        'Nenhum envio automático será executado. Revise as diferenças e escolha a ação manual.'
       );
       this.state = 'CONFLICT_REQUIRES_ACTION';
-      this.headline = 'Divergência detectada entre os dados locais e o Google Drive.';
-      this.detail =
-        'Nenhuma sobrescrita automática foi executada e nenhum registro foi descartado. Use o painel de reconciliação no card 3 para decidir.';
+      this.headline = 'Divergência identificada — ação manual necessária';
+      this.detail = `Dados locais: ${syncSnap.localRecordsCount} registro(s) preservados no localStorage. Dados no Google Drive: ${validation.summary.totalItemsCount} registro(s) mantidos sem alterações (0 PATCH / 0 POST). Isto não é erro de autenticação nem estrutural; revise a comparação antes de decidir.`;
       this.emit();
       return;
     }
 
-    // Local possui dados e Drive está vazio (sem disparo automático de PATCH na leitura inicial)
+    // CASO 3b: Local possui dados e Drive está vazio (sem disparo automático de PATCH/POST)
     this.localOnlyPendingUpload = true;
-    this.error = {
-      code: 'DATA_CONFLICT',
-      stage: 'Comparação local × Google Drive',
-      message: `Existem ${syncSnap.localRecordsCount} registro(s) locais e 0 registro(s) no Google Drive.`,
-      guidance:
-        'Nenhum envio automático foi disparado durante a leitura inicial. Revise os dados e envie manualmente quando desejar.',
-      canRetry: true,
-      requiresReauth: false,
-      requiresPicker: false,
-    };
+    this.error = null;
     this.updateStep(
       'compare_local_remote',
       'attention',
-      `${syncSnap.localRecordsCount} registro(s) locais e 0 registro(s) no Google Drive.`
+      `${syncSnap.localRecordsCount} registro(s) locais × 0 registro(s) no Google Drive.`
     );
     this.updateStep(
       'sync_ready',
       'attention',
-      'Aguardando confirmação manual antes de enviar dados locais ao Drive.'
+      'Nenhum envio automático será disparado. Use o envio manual quando desejar gravar no Drive.'
     );
     this.state = 'CONFLICT_REQUIRES_ACTION';
-    this.headline = 'Existem dados locais ainda não enviados ao Google Drive.';
-    this.detail = `Foram encontrados ${syncSnap.localRecordsCount} registro(s) neste navegador e 0 no backup oficial. Nenhum PATCH ou POST foi disparado na leitura inicial.`;
+    this.headline = 'Divergência identificada — ação manual necessária';
+    this.detail = `Dados locais: ${syncSnap.localRecordsCount} registro(s) preservados no localStorage. Google Drive: 0 registro(s) mantidos sem alterações (0 PATCH / 0 POST). Isto não é erro de autenticação nem de estrutura; clique em "Enviar dados locais para o Google Drive (manual)" para revisar e confirmar a gravação.`;
     this.emit();
   }
 }

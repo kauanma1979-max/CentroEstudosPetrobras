@@ -433,8 +433,47 @@ export interface PendingSyncConflict {
   baseEnvelopeRoot: Record<string, unknown>;
 }
 
+export interface PendingManualUpload {
+  fileId: string;
+  fileName: string;
+  preparedAt: string;
+  remoteRevision: number;
+  remoteModifiedTime: string | null;
+  remoteSha256Status: Sha256ValidationStatus;
+  remoteDataSha256: string;
+  remoteRawSha256: string;
+  previousRemoteRawText: string;
+  remoteSummary: BackupStructureSummary;
+  localDataSha256: string;
+  localSummary: BackupStructureSummary;
+  structureRows: RecoveryStructureDiffRow[];
+  isRemoteNewerOrDivergent: boolean;
+  divergenceReason: string | null;
+}
+
+export interface ManualUploadResult {
+  fileId: string;
+  fileName: string;
+  completedAt: string;
+  revisionBefore: number;
+  revisionAfter: number;
+  previousRemoteRawSha256: string;
+  previousRemoteDataSha256: string;
+  previousRemoteRawText: string;
+  newDataSha256: string;
+  newRawSha256: string;
+  remoteModifiedTime: string | null;
+  remoteRecordsBefore: number;
+  remoteRecordsAfter: number;
+  localRecordsCount: number;
+  postCreated: false;
+  manualConfirmed: true;
+  postWriteGetVerified: true;
+}
+
 export interface AutoSyncStateSnapshot {
   enabled: boolean;
+  autoUploadMode: 'manual_only';
   status: DriveSyncStatus;
   statusLabel: string;
   statusDescription: string;
@@ -460,6 +499,11 @@ export interface AutoSyncStateSnapshot {
   recoveryError: string | null;
   recoveryResult: SafeRemoteRecoveryResult | null;
   pendingConflict: PendingSyncConflict | null;
+  pendingManualUpload: PendingManualUpload | null;
+  manualUploadPreparing: boolean;
+  manualUploadInProgress: boolean;
+  manualUploadError: string | null;
+  lastManualUploadResult: ManualUploadResult | null;
   debounceMs: number;
 }
 

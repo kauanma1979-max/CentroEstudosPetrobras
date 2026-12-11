@@ -250,7 +250,7 @@ test('auto-sync defaults to disabled and executes zero Drive calls until explici
   engine.dispose();
 });
 
-test('1 & 9 & 10. Local change triggers debounced PATCH on existing File ID with pre-GET and post-GET SHA-256 verification (no POST)', async () => {
+test('1 & 9 & 10. Local change never auto-PATCHes; explicit manual flush PATCHes existing File ID with pre-GET and post-GET SHA-256 verification (no POST)', async () => {
   const drive = await createMockDriveServer(createEmptyBackupDataPayload());
   let local = createEmptyBackupDataPayload();
   const engine = new DriveAutoSyncEngine({
@@ -266,6 +266,8 @@ test('1 & 9 & 10. Local change triggers debounced PATCH on existing File ID with
     storage: createMemoryStorage(),
   });
   await engine.primeLocalBaseline(local);
+  assert.equal(engine.getSnapshot().enabled, false);
+  assert.equal(engine.getSnapshot().autoUploadMode, 'manual_only');
 
   const statuses: string[] = [];
   engine.subscribe((s) => statuses.push(s.status));
@@ -274,10 +276,20 @@ test('1 & 9 & 10. Local change triggers debounced PATCH on existing File ID with
     ...local,
     studentAttempts: [makeAttempt('a1', 'Q1', 'acerto', '2026-12-10T11:00:00.000Z')],
   };
-  await engine.notifyLocalDataChanged(local);
-  assert.equal(engine.getSnapshot().status, 'pending');
+  const scheduled = await engine.notifyLocalDataChanged(local);
+  assert.equal(scheduled, false);
+  assert.equal(engine.getSnapshot().hasPendingChanges, true);
 
   await wait(80);
+  // Zero automatic Drive calls while awaiting explicit manual confirmation
+  assert.equal(drive.state.calls.length, 0);
+
+  // Unconfirmed flushNow() MUST also be a no-op
+  await engine.flushNow({ forceEvenIfDisabled: true });
+  assert.equal(drive.state.calls.length, 0);
+
+  // Explicit manual confirmation executes pre-GET, PATCH (existing File ID), post-GET
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
 
   const methods = drive.state.calls.map((c) => c.method);
   assert.deepEqual(methods, ['GET', 'GET', 'PATCH', 'GET', 'GET']);
@@ -321,6 +333,11 @@ test('2. Multiple rapid local changes coalesce into a single grouped PATCH conta
   }
 
   await wait(100);
+  // Rapid local edits never trigger automatic upload
+  assert.equal(drive.state.calls.length, 0);
+
+  // Single confirmed manual upload persists the latest accumulated state (5 attempts)
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
 
   const patchCalls = drive.state.calls.filter((c) => c.method === 'PATCH');
   assert.equal(patchCalls.length, 1);
@@ -355,8 +372,8 @@ test('3. Unchanged content does not trigger PATCH', async () => {
   const scheduled = await engine.notifyLocalDataChanged(structuredClone(local));
   assert.equal(scheduled, false);
 
-  // Even forcing a flush performs GET comparison and skips PATCH
-  await engine.flushNow();
+  // Even forcing a manual flush performs GET comparison and skips PATCH when identical
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(drive.state.calls.filter((c) => c.method === 'PATCH').length, 0);
   assert.equal(engine.getSnapshot().status, 'synced');
   engine.dispose();
@@ -388,15 +405,18 @@ test('4. Network failure preserves local data and pending flag until reconnectio
   };
   await engine.notifyLocalDataChanged(local);
   await wait(60);
+  assert.equal(drive.state.calls.length, 0);
 
+  // Manual upload attempt while network fails maps to offline and preserves local data
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(engine.getSnapshot().status, 'offline');
   assert.equal(engine.getSnapshot().hasPendingChanges, true);
   assert.equal(local.studentAttempts.length, 1);
 
-  // Recover connection
+  // Recover connection — still requires explicit manual confirmation to upload
   drive.state.failNetwork = false;
   online = true;
-  await engine.flushNow();
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(engine.getSnapshot().status, 'synced');
   assert.equal(engine.getSnapshot().hasPendingChanges, false);
   assert.equal(drive.state.writeCount, 1);
@@ -433,15 +453,23 @@ test('5. Expired OAuth token preserves pending queue and flushes after re-authen
   };
   await engine.notifyLocalDataChanged(local);
   await wait(60);
+  assert.equal(drive.state.calls.length, 0);
 
+  // Manual upload with expired token surfaces auth_expired without discarding local progress
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(engine.getSnapshot().status, 'auth_expired');
   assert.equal(engine.getSnapshot().hasPendingChanges, true);
   assert.equal(expiredNotified, 1);
   assert.equal(local.studentAttempts.length, 1);
 
-  // Reconnect with fresh token
+  // Reconnect with fresh token executes read-only GET check — NEVER auto-PATCHes
   token = 'fresh-token';
   await engine.notifyAuthConnected();
+  assert.equal(drive.state.writeCount, 0);
+  assert.equal(engine.getSnapshot().hasPendingChanges, true);
+
+  // Explicit manual confirmation succeeds
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(engine.getSnapshot().status, 'synced');
   assert.equal(engine.getSnapshot().hasPendingChanges, false);
   assert.equal(drive.state.writeCount, 1);
@@ -496,8 +524,10 @@ test('6 & 7. Remote conflict stops silent overwrite and two devices reconcile cl
   };
   await engineA.notifyLocalDataChanged(deviceALocal);
   await wait(60);
+  assert.equal(drive.state.writeCount, 0);
 
-  // Silent overwrite MUST be blocked
+  // Attempted manual flush detects remote conflict before writing and blocks silent overwrite
+  await engineA.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(drive.state.writeCount, 0);
   const conflictSnap = engineA.getSnapshot();
   assert.equal(conflictSnap.status, 'conflict');
@@ -604,7 +634,7 @@ test('9b. Unauthorized File ID is strictly blocked from writing', async () => {
     storage: createMemoryStorage(),
   });
 
-  await engine.flushNow();
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(drive.state.calls.length, 0);
   assert.equal(engine.getSnapshot().status, 'error');
   assert.equal(engine.getSnapshot().lastErrorCode, 'UNAUTHORIZED_FILE_ID');
@@ -633,7 +663,7 @@ test('10b. Corrupted post-write GET SHA-256 refuses to mark status as synced', a
     ...local,
     studentAttempts: [makeAttempt('a1', 'Q1', 'acerto', '2026-12-10T11:00:00.000Z')],
   };
-  await engine.flushNow();
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
 
   assert.equal(engine.getSnapshot().status, 'error');
   assert.notEqual(engine.getSnapshot().status, 'synced');
@@ -746,9 +776,15 @@ test('Single-flight queue drains changes arriving while a PATCH is already in fl
     ...local,
     studentAttempts: [makeAttempt('a1', 'Q1', 'acerto', '2026-12-10T11:01:00.000Z')],
   };
-  await engine.flushNow();
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   await wait(140);
 
+  // Edit arriving mid-flight MUST NOT trigger an automatic second PATCH
+  assert.equal(drive.state.writeCount, 1);
+  assert.equal(engine.getSnapshot().hasPendingChanges, true);
+
+  // A second explicit manual confirmation sends the subsequent edit
+  await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
   assert.equal(drive.state.writeCount, 2);
   const finalSaved = JSON.parse(drive.state.rawText) as { data: BackupDataPayload };
   assert.equal(finalSaved.data.studentAttempts.length, 2);
@@ -780,7 +816,7 @@ test('HTTP 409, 429, and 503 map cleanly without losing pending changes', async 
       fetchImpl: drive.fetchImpl,
       storage: createMemoryStorage(),
     });
-    await engine.flushNow();
+    await engine.flushNow({ forceEvenIfDisabled: true, manualConfirmed: true });
     const snap = engine.getSnapshot();
     assert.equal(snap.status, expectedStatus);
     assert.equal(snap.lastErrorCode, expectedCode);
@@ -875,10 +911,11 @@ test('Safe recovery: empty browser (Edge) with 6 remote records performs GET-onl
   assert.equal(await computeBackupDataSha256(storedCheck.data), expectedSha);
   assert.equal(storage.getItem('exam_intel_sidebar_collapsed_v1'), 'true');
 
-  // Enable auto-sync after recovery: first op MUST be read-only GET, zero PATCH
+  // Post-recovery re-verification: read-only GET, auto-upload remains permanently disabled (manual_only)
   const snapAfterEnable = await engine.enableAutoSyncAfterRecovery();
   await wait(60);
-  assert.equal(snapAfterEnable.enabled, true);
+  assert.equal(snapAfterEnable.enabled, false);
+  assert.equal(snapAfterEnable.autoUploadMode, 'manual_only');
   assert.equal(snapAfterEnable.status, 'synced');
   assert.equal(snapAfterEnable.recoveryResult?.postRecoveryCheckCompleted, true);
   assert.equal(
@@ -1053,4 +1090,163 @@ test('Safe recovery: rolls back localStorage from in-memory snapshot if a storag
   assert.equal(baseStorage.getItem('exam_intel_student_attempts_v1'), null);
   engine.dispose();
 });
+
+test('Manual-only policy: answering a question saves locally and NEVER triggers PATCH/POST even after setEnabled(true)', async () => {
+  const drive = await createMockDriveServer(createEmptyBackupDataPayload(), 2);
+  const storage = createMemoryStorage();
+  storage.setItem('exam_intel_drive_autosync_enabled_v1', 'true');
+  let local = createEmptyBackupDataPayload();
+
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 15,
+    defaultEnabled: true,
+    getAccessToken: () => 'valid-token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+    },
+    fetchImpl: drive.fetchImpl,
+    storage,
+  });
+
+  // Persisted legacy flag must be forced off
+  assert.equal(engine.getSnapshot().enabled, false);
+  assert.equal(storage.getItem('exam_intel_drive_autosync_enabled_v1'), 'false');
+
+  // Calling setEnabled(true) cannot re-enable automatic uploads
+  engine.setEnabled(true);
+  assert.equal(engine.getSnapshot().enabled, false);
+
+  await engine.primeLocalBaseline(local);
+  await engine.checkRemoteOnConnect();
+
+  // Simulate student answering a question and persisting to localStorage
+  const attempt = makeAttempt('q-ans-1', 'Q42', 'acerto', '2026-12-11T12:00:00.000Z');
+  local = {
+    ...local,
+    studentAttempts: [attempt],
+    performanceMap: {
+      Q42: { status: 'acerto', updatedAt: '2026-12-11T12:00:00.000Z' },
+    },
+  };
+  storage.setItem('exam_intel_student_attempts_v1', JSON.stringify(local.studentAttempts));
+  storage.setItem('exam_intel_performance_v1', JSON.stringify(local.performanceMap));
+
+  const scheduled = await engine.notifyLocalDataChanged(local);
+  assert.equal(scheduled, false);
+  await wait(80);
+
+  // GET reads are allowed; PATCH and POST MUST be zero
+  assert.equal(drive.state.calls.some((c) => c.method === 'PATCH'), false);
+  assert.equal(drive.state.calls.some((c) => c.method === 'POST'), false);
+  assert.equal(engine.getSnapshot().hasPendingChanges, true);
+  assert.equal(engine.getSnapshot().statusLabel, 'Divergência identificada — ação manual necessária');
+
+  // Local progress remains intact in localStorage
+  assert.equal(JSON.parse(storage.getItem('exam_intel_student_attempts_v1')!).length, 1);
+  assert.equal(JSON.parse(storage.getItem('exam_intel_performance_v1')!).Q42.status, 'acerto');
+  engine.dispose();
+});
+
+test('Manual-only policy: two-phase prepareManualUpload → confirmManualUpload preserves previous remote JSON, requires overwrite ack, blocks remote drift, and maintains File ID', async () => {
+  const initialRemote: BackupDataPayload = {
+    ...createEmptyBackupDataPayload(),
+    studentAttempts: [makeAttempt('r1', 'Q1', 'acerto', '2026-12-11T10:00:00.000Z')],
+  };
+  const drive = await createMockDriveServer(initialRemote, 4);
+  const originalRemoteRaw = drive.state.rawText;
+  let local: BackupDataPayload = {
+    ...createEmptyBackupDataPayload(),
+    studentAttempts: [
+      makeAttempt('r1', 'Q1', 'acerto', '2026-12-11T10:00:00.000Z'),
+      makeAttempt('l2', 'Q2', 'erro', '2026-12-11T11:00:00.000Z'),
+    ],
+  };
+
+  const engine = new DriveAutoSyncEngine({
+    debounceMs: 15,
+    getAccessToken: () => 'valid-token',
+    getLinkedFile: () => makeLinkedFile(),
+    getLocalData: () => local,
+    applyLocalData: (next) => {
+      local = next;
+    },
+    fetchImpl: drive.fetchImpl,
+    storage: createMemoryStorage(),
+  });
+
+  // Step 1: prepareManualUpload performs GET-only preview (0 PATCH / 0 POST)
+  const preview = await engine.prepareManualUpload();
+  assert.ok(preview);
+  assert.equal(preview.fileId, OFFICIAL_BACKUP_FILE_ID);
+  assert.equal(preview.fileName, OFFICIAL_BACKUP_FILENAME);
+  assert.equal(preview.remoteRevision, 4);
+  assert.equal(preview.localSummary.totalItemsCount, 2);
+  assert.equal(preview.remoteSummary.totalItemsCount, 1);
+  assert.equal(preview.structureRows.length, 7);
+  assert.equal(preview.isRemoteNewerOrDivergent, true);
+  assert.equal(preview.previousRemoteRawText, originalRemoteRaw);
+  assert.equal(drive.state.calls.some((c) => c.method === 'PATCH' || c.method === 'POST'), false);
+
+  // Step 2: confirmManualUpload refuses to overwrite when acknowledgeRemoteOverwrite is false
+  const refused = await engine.confirmManualUpload({
+    expectedRemoteRevision: preview.remoteRevision,
+    expectedRemoteDataSha256: preview.remoteDataSha256,
+    acknowledgeRemoteOverwrite: false,
+  });
+  assert.equal(refused, null);
+  assert.equal(drive.state.writeCount, 0);
+
+  // Step 3: Remote changes concurrently between preview and confirmation → abort without PATCH
+  const newerRemote = await buildOfficialBackupEnvelopeV1({
+    fileId: OFFICIAL_BACKUP_FILE_ID,
+    data: {
+      ...initialRemote,
+      studentAttempts: [
+        ...initialRemote.studentAttempts,
+        makeAttempt('r-new', 'Q9', 'acerto', '2026-12-11T11:30:00.000Z'),
+      ],
+    },
+    previousRevision: 4,
+    installationId: 'other-browser',
+  });
+  drive.state.rawText = newerRemote.rawJsonText;
+
+  const abortedOnDrift = await engine.confirmManualUpload({
+    expectedRemoteRevision: preview.remoteRevision,
+    expectedRemoteDataSha256: preview.remoteDataSha256,
+    acknowledgeRemoteOverwrite: true,
+  });
+  assert.equal(abortedOnDrift, null);
+  assert.equal(drive.state.writeCount, 0);
+  assert.equal(drive.state.rawText, newerRemote.rawJsonText);
+
+  // Step 4: Fresh prepare + explicit confirmation succeeds on the exact official File ID (0 POST)
+  const freshPreview = await engine.prepareManualUpload();
+  assert.ok(freshPreview);
+  assert.equal(freshPreview.remoteRevision, 5);
+  assert.equal(freshPreview.previousRemoteRawText, newerRemote.rawJsonText);
+
+  const result = await engine.confirmManualUpload({
+    expectedRemoteRevision: freshPreview.remoteRevision,
+    expectedRemoteDataSha256: freshPreview.remoteDataSha256,
+    acknowledgeRemoteOverwrite: true,
+  });
+  assert.ok(result);
+  assert.equal(result.fileId, OFFICIAL_BACKUP_FILE_ID);
+  assert.equal(result.revisionBefore, 5);
+  assert.equal(result.revisionAfter, 6);
+  assert.equal(result.previousRemoteRawText, newerRemote.rawJsonText);
+  assert.equal(result.postCreated, false);
+  assert.equal(result.manualConfirmed, true);
+  assert.equal(result.postWriteGetVerified, true);
+  assert.equal(drive.state.writeCount, 1);
+  assert.equal(drive.state.calls.some((c) => c.method === 'POST'), false);
+  const patchCall = drive.state.calls.find((c) => c.method === 'PATCH')!;
+  assert.ok(patchCall.url.includes(OFFICIAL_BACKUP_FILE_ID));
+  assert.equal(engine.getSnapshot().status, 'synced');
+  engine.dispose();
+});
+
 

@@ -19,6 +19,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Unlink,
+  Upload,
 } from 'lucide-react';
 import {
   GOOGLE_DRIVE_CONFIG,
@@ -248,6 +249,73 @@ function BackupSyncViewContent({
     useState<DriveOperationStateSnapshot>(() =>
       createInitialDriveOperationState()
     );
+  const [manualOverwriteAck, setManualOverwriteAck] = useState(false);
+
+  const handlePrepareManualUpload = () => {
+    if (!syncEngine) return;
+    setManualOverwriteAck(false);
+    setFeedback(null);
+    void syncEngine.prepareManualUpload().then((preview) => {
+      setLocalAudit(inspectLocalProgressStorage());
+      if (preview) {
+        setFeedback({
+          type: 'info',
+          message: `Pré-verificação GET concluída (rev. ${preview.remoteRevision}). Revise as diferenças nas 7 estruturas e confirme explicitamente para gravar (PATCH) no Google Drive.`,
+        });
+        window.setTimeout(() => {
+          document
+            .getElementById('manual-upload-confirm-panel')
+            ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }, 60);
+      } else {
+        const errMsg = syncEngine.getSnapshot().manualUploadError;
+        if (errMsg) {
+          setFeedback({ type: 'error', message: errMsg });
+        }
+      }
+    });
+  };
+
+  const handleConfirmManualUpload = () => {
+    if (!syncEngine || !autoSyncState?.pendingManualUpload) return;
+    const preview = autoSyncState.pendingManualUpload;
+    setFeedback(null);
+    void syncEngine
+      .confirmManualUpload({
+        expectedRemoteRevision: preview.remoteRevision,
+        expectedRemoteDataSha256: preview.remoteDataSha256,
+        acknowledgeRemoteOverwrite: preview.isRemoteNewerOrDivergent
+          ? manualOverwriteAck
+          : true,
+      })
+      .then((result) => {
+        setManualOverwriteAck(false);
+        setLocalAudit(inspectLocalProgressStorage());
+        if (result) {
+          setFeedback({
+            type: 'success',
+            message: `Envio manual concluído e revalidado via GET: revisão ${result.revisionBefore} → ${result.revisionAfter} (${result.remoteRecordsAfter} registro(s), mesmo File ID, 0 POST).`,
+          });
+        } else {
+          const errMsg = syncEngine.getSnapshot().manualUploadError;
+          if (errMsg) {
+            setFeedback({ type: 'error', message: errMsg });
+          }
+        }
+      });
+  };
+
+  const handleDownloadPreviousRemoteCopy = (rawText: string, revisionBefore: number) => {
+    const blob = new Blob([rawText], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `CENTRAL_DE_PROVAS_BACKUP_anterior_rev${revisionBefore}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const stageCopy = resolveBackupSyncStageCopy(
     operationState,
     Boolean(comparativeAudit)
@@ -1413,19 +1481,29 @@ function BackupSyncViewContent({
                 </button>
               )}
 
-              {flowState.state === 'CONFLICT_REQUIRES_ACTION' &&
-                flowState.localOnlyPendingUpload &&
-                syncEngine && (
+              {authState.connected &&
+                linkedFile?.fileId &&
+                syncEngine &&
+                (flowState.state === 'CONFLICT_REQUIRES_ACTION' ||
+                  flowState.localOnlyPendingUpload ||
+                  Boolean(autoSyncState?.hasPendingChanges)) && (
                   <button
                     type="button"
-                    onClick={() =>
-                      void syncEngine.flushNow({ forceEvenIfDisabled: true })
+                    onClick={handlePrepareManualUpload}
+                    disabled={
+                      isAnyBusy ||
+                      Boolean(autoSyncState?.inFlight) ||
+                      Boolean(autoSyncState?.manualUploadPreparing) ||
+                      Boolean(autoSyncState?.manualUploadInProgress)
                     }
-                    disabled={isAnyBusy || Boolean(autoSyncState?.inFlight)}
                     className="ui-btn-primary"
                   >
-                    <Cloud className="h-4 w-4" />
-                    <span>Enviar dados locais ao Drive</span>
+                    {autoSyncState?.manualUploadPreparing ? (
+                      <RefreshCw className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Upload className="h-4 w-4" />
+                    )}
+                    <span>Enviar dados locais para o Google Drive (manual)</span>
                   </button>
                 )}
 
@@ -1441,28 +1519,6 @@ function BackupSyncViewContent({
                   <span>Reverificar agora</span>
                 </button>
               )}
-
-              {flowState.state === 'SYNCHRONIZED' &&
-                autoSyncState &&
-                !autoSyncState.enabled &&
-                syncEngine && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      syncEngine.setEnabled(true);
-                      setFeedback({
-                        type: 'info',
-                        message:
-                          'Sincronização automática ativada (debounce de 2s com pré-leitura GET, PATCH e releitura SHA-256).',
-                      });
-                    }}
-                    disabled={isAnyBusy || autoSyncState.inFlight}
-                    className="ui-btn-primary"
-                  >
-                    <ShieldCheck className="h-4 w-4" />
-                    <span>Ativar sincronização automática</span>
-                  </button>
-                )}
 
               {flowState.state === 'ERROR' && (
                 <button
@@ -1484,6 +1540,43 @@ function BackupSyncViewContent({
                   </span>
                 </button>
               )}
+            </div>
+          </div>
+
+          <div
+            aria-label="Separação de responsabilidades de sincronização"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+          >
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 text-xs">
+              <div className="font-semibold text-[var(--text-primary)]">
+                1. Leitura e verificação automática
+              </div>
+              <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">
+                OAuth, vínculo oficial, leitura <span className="font-mono">GET</span>,
+                schema v1, <span className="font-mono">SHA-256</span> e comparação
+                local × Drive.
+              </p>
+            </div>
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 text-xs">
+              <div className="font-semibold text-[var(--text-primary)]">
+                2. Salvamento local automático
+              </div>
+              <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">
+                Seu progresso continua sendo salvo automaticamente no{' '}
+                <span className="font-mono">localStorage</span> a cada ação, sem
+                depender da nuvem.
+              </p>
+            </div>
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 text-xs">
+              <div className="font-semibold text-[var(--text-primary)]">
+                3. Envio manual para o Drive
+              </div>
+              <p className="mt-0.5 leading-relaxed text-[var(--text-secondary)]">
+                O Google Drive é a referência principal. Nenhum{' '}
+                <span className="font-mono">PATCH</span> ou{' '}
+                <span className="font-mono">POST</span> é enviado sem sua confirmação
+                explícita.
+              </p>
             </div>
           </div>
 
@@ -1916,7 +2009,7 @@ function BackupSyncViewContent({
                 )}
                 <div className="space-y-0.5">
                   <div className="font-semibold text-[var(--text-primary)]">
-                    Sincronização automática:{' '}
+                    Modo de sincronização (Drive principal):{' '}
                     <span>{autoSyncState.statusLabel}</span>
                   </div>
                   <p className="leading-relaxed text-[var(--text-secondary)]">
@@ -1941,40 +2034,35 @@ function BackupSyncViewContent({
                 {autoSyncState.status === 'error' && (
                   <button
                     type="button"
-                    onClick={() =>
-                      void syncEngine.flushNow({ forceEvenIfDisabled: true })
-                    }
+                    onClick={() => void handleReadAndValidate()}
                     disabled={autoSyncState.inFlight || !authState.connected}
                     className="ui-btn-secondary"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Tentar novamente</span>
+                    <span>Reverificar via GET</span>
                   </button>
                 )}
 
                 <button
                   type="button"
-                  onClick={() => {
-                    const nextEnabled = !autoSyncState.enabled;
-                    syncEngine.setEnabled(nextEnabled);
-                    setFeedback({
-                      type: 'info',
-                      message: nextEnabled
-                        ? 'Sincronização automática ativada para homologação nesta sessão (debounce de 2s com pré-leitura GET, PATCH e releitura SHA-256).'
-                        : 'Sincronização automática pausada. Seus dados locais permanecem intactos e nenhuma gravação automática será disparada.',
-                    });
-                  }}
-                  disabled={busyAction !== null || autoSyncState.inFlight}
-                  className={
-                    autoSyncState.enabled ? 'ui-btn-secondary' : 'ui-btn-primary'
+                  onClick={handlePrepareManualUpload}
+                  disabled={
+                    busyAction !== null ||
+                    autoSyncState.inFlight ||
+                    autoSyncState.manualUploadPreparing ||
+                    autoSyncState.manualUploadInProgress ||
+                    !authState.connected ||
+                    !autoSyncState.isOfficialAuthorizedFile
                   }
+                  className="ui-btn-primary"
+                  title="Executa pré-leitura GET e abre a revisão das 7 estruturas antes de gravar (PATCH) no arquivo oficial no Google Drive."
                 >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>
-                    {autoSyncState.enabled
-                      ? 'Desativar sincronização automática'
-                      : 'Ativar sincronização automática'}
-                  </span>
+                  {autoSyncState.manualUploadPreparing ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  <span>Preparar envio manual para o Google Drive</span>
                 </button>
               </div>
             </div>
@@ -2043,6 +2131,253 @@ function BackupSyncViewContent({
                 <p className="mt-0.5 leading-relaxed text-[var(--text-primary)]">
                   {autoSyncState.lastError}
                 </p>
+              </div>
+            )}
+
+            {autoSyncState.manualUploadError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-3 text-[var(--status-error)]"
+              >
+                <div className="font-semibold">
+                  Envio manual bloqueado ou não concluído:
+                </div>
+                <p className="mt-0.5 leading-relaxed text-[var(--text-primary)]">
+                  {autoSyncState.manualUploadError}
+                </p>
+              </div>
+            )}
+
+            {autoSyncState.pendingManualUpload && (
+              <div
+                id="manual-upload-confirm-panel"
+                aria-label="Confirmação de envio manual para o Google Drive"
+                className="space-y-3 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]/60 p-3.5"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--text-primary)]">
+                    <Upload className="h-4 w-4 text-[var(--status-warning)]" />
+                    <span>Confirmar envio manual para o Google Drive (gravará na nuvem)</span>
+                  </div>
+                  <p className="leading-relaxed text-[var(--text-secondary)]">
+                    Esta ação atualizará o conteúdo do arquivo oficial existente{' '}
+                    <span className="font-mono">{autoSyncState.pendingManualUpload.fileName}</span>{' '}
+                    (File ID:{' '}
+                    <span className="font-mono">{autoSyncState.pendingManualUpload.fileId}</span>)
+                    via <span className="font-mono">PATCH</span>, sem criar outro arquivo (0{' '}
+                    <span className="font-mono">POST</span>). Uma cópia integral do JSON remoto
+                    anterior já foi preservada em memória e, antes de gravar, o sistema fará nova
+                    leitura <span className="font-mono">GET</span> para impedir sobrescrita
+                    silenciosa de uma versão mais recente.
+                  </p>
+                </div>
+
+                <dl className="grid grid-cols-1 gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      Revisão remota atual
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                      rev. {autoSyncState.pendingManualUpload.remoteRevision}
+                      {autoSyncState.pendingManualUpload.remoteModifiedTime
+                        ? ` · ${formatDateTime(autoSyncState.pendingManualUpload.remoteModifiedTime)}`
+                        : ''}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      Totais (Local → Drive)
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                      {autoSyncState.pendingManualUpload.localSummary.totalItemsCount} local →{' '}
+                      {autoSyncState.pendingManualUpload.remoteSummary.totalItemsCount} Drive
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      SHA-256 remoto atual
+                    </dt>
+                    <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                      {autoSyncState.pendingManualUpload.remoteDataSha256}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      SHA-256 local a enviar
+                    </dt>
+                    <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                      {autoSyncState.pendingManualUpload.localDataSha256}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="overflow-x-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[11px] text-[var(--text-muted)]">
+                        <th className="px-2.5 py-1.5 font-semibold">Estrutura</th>
+                        <th className="px-2.5 py-1.5 text-right font-semibold">Local</th>
+                        <th className="px-2.5 py-1.5 text-right font-semibold">Drive atual</th>
+                        <th className="px-2.5 py-1.5 text-right font-semibold">Diferença</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {autoSyncState.pendingManualUpload.structureRows.map((row) => (
+                        <tr
+                          key={row.key}
+                          className="border-b border-[var(--border-subtle)] last:border-b-0"
+                        >
+                          <td className="px-2.5 py-1.5 font-medium text-[var(--text-primary)]">
+                            {row.label}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                            {row.localCount}
+                          </td>
+                          <td className="px-2.5 py-1.5 text-right font-mono tabular-nums">
+                            {row.remoteCount}
+                          </td>
+                          <td
+                            className={`px-2.5 py-1.5 text-right font-mono tabular-nums ${
+                              row.localCount === row.remoteCount
+                                ? 'text-[var(--text-muted)]'
+                                : 'font-semibold text-[var(--status-warning)]'
+                            }`}
+                          >
+                            {row.localCount - row.remoteCount > 0
+                              ? `+${row.localCount - row.remoteCount}`
+                              : row.localCount - row.remoteCount}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {autoSyncState.pendingManualUpload.isRemoteNewerOrDivergent && (
+                  <div className="space-y-2 rounded border border-[var(--status-warning-border)] bg-[var(--bg-surface)] p-2.5">
+                    <p className="font-medium text-[var(--status-warning)]">
+                      Atenção: o arquivo no Google Drive já possui registros ou divergiu desde a
+                      última leitura.
+                    </p>
+                    {autoSyncState.pendingManualUpload.divergenceReason && (
+                      <p className="text-[var(--text-secondary)]">
+                        {autoSyncState.pendingManualUpload.divergenceReason}
+                      </p>
+                    )}
+                    <label className="flex cursor-pointer items-start gap-2 text-[var(--text-primary)]">
+                      <input
+                        type="checkbox"
+                        checked={manualOverwriteAck}
+                        onChange={(event) => setManualOverwriteAck(event.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        Confirmo que revisei as diferenças acima e autorizo substituir o conteúdo
+                        atual do arquivo oficial no Google Drive pela versão local deste navegador.
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleConfirmManualUpload}
+                    disabled={
+                      autoSyncState.manualUploadInProgress ||
+                      autoSyncState.inFlight ||
+                      !authState.connected ||
+                      (autoSyncState.pendingManualUpload.isRemoteNewerOrDivergent &&
+                        !manualOverwriteAck)
+                    }
+                    className="ui-btn-primary"
+                  >
+                    {autoSyncState.manualUploadInProgress ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" />
+                    )}
+                    <span>Confirmar gravação manual no Google Drive (PATCH)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualOverwriteAck(false);
+                      syncEngine.cancelManualUpload();
+                    }}
+                    disabled={autoSyncState.manualUploadInProgress}
+                    className="ui-btn-secondary"
+                  >
+                    <span>Cancelar</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {autoSyncState.lastManualUploadResult && !autoSyncState.pendingManualUpload && (
+              <div
+                aria-label="Resultado do último envio manual"
+                className="space-y-2 rounded-lg border border-[var(--status-success-border)] bg-[var(--status-success-bg)]/60 p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-[var(--status-success)]">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>
+                      Último envio manual confirmado e revalidado via GET em{' '}
+                      {formatDateTime(autoSyncState.lastManualUploadResult.completedAt)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleDownloadPreviousRemoteCopy(
+                        autoSyncState.lastManualUploadResult!.previousRemoteRawText,
+                        autoSyncState.lastManualUploadResult!.revisionBefore
+                      )
+                    }
+                    className="ui-btn-secondary"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      Baixar cópia anterior em memória (rev.{' '}
+                      {autoSyncState.lastManualUploadResult.revisionBefore})
+                    </span>
+                  </button>
+                </div>
+                <dl className="grid grid-cols-1 gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">Revisão</dt>
+                    <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                      rev. {autoSyncState.lastManualUploadResult.revisionBefore} →{' '}
+                      {autoSyncState.lastManualUploadResult.revisionAfter}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      File ID preservado
+                    </dt>
+                    <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-primary)]">
+                      {autoSyncState.lastManualUploadResult.fileId} (0 POST)
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      Registros no Drive
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                      {autoSyncState.lastManualUploadResult.remoteRecordsBefore} →{' '}
+                      {autoSyncState.lastManualUploadResult.remoteRecordsAfter}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-[var(--text-muted)]">
+                      Novo SHA-256 verificado
+                    </dt>
+                    <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                      {autoSyncState.lastManualUploadResult.newDataSha256}
+                    </dd>
+                  </div>
+                </dl>
               </div>
             )}
 
@@ -2286,7 +2621,7 @@ function BackupSyncViewContent({
                       </div>
                     </div>
 
-                    {!autoSyncState.enabled ? (
+                    {!autoSyncState.recoveryResult.postRecoveryCheckCompleted ? (
                       <button
                         type="button"
                         disabled={
@@ -2302,21 +2637,19 @@ function BackupSyncViewContent({
                                 type: snap.status === 'synced' ? 'success' : 'info',
                                 message:
                                   snap.status === 'synced'
-                                    ? 'Sincronização automática ativada. A verificação inicial somente leitura (GET) confirmou equivalência sem executar PATCH.'
-                                    : `Sincronização automática ativada (status atual: ${snap.statusLabel}).`,
+                                    ? 'Equivalência reconfirmada via GET (0 PATCH / 0 POST). O envio ao Google Drive permanece exclusivamente manual.'
+                                    : `Verificação GET concluída (status atual: ${snap.statusLabel}). Nenhum PATCH foi enviado.`,
                               });
                             });
                         }}
-                        className="ui-btn-primary"
+                        className="ui-btn-secondary"
                       >
                         <ShieldCheck className="h-3.5 w-3.5" />
-                        <span>Ativar sincronização automática</span>
+                        <span>Reverificar equivalência via GET</span>
                       </button>
                     ) : (
                       <span className="font-medium text-[var(--status-success)]">
-                        {autoSyncState.recoveryResult.postRecoveryCheckCompleted
-                          ? 'Sincronização ativa — equivalência confirmada via GET (0 PATCH)'
-                          : 'Sincronização automática ativa'}
+                        Equivalência confirmada via GET (0 PATCH · envio exclusivamente manual)
                       </span>
                     )}
                   </div>

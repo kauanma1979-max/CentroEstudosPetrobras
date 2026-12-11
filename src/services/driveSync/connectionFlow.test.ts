@@ -635,8 +635,12 @@ test('15b. Leitura inicial com auto-sync já ativado, dados locais e Drive vazio
   await new Promise((resolve) => setTimeout(resolve, 50));
 
   assert.equal(snap.state, 'CONFLICT_REQUIRES_ACTION');
+  assert.equal(snap.stateLabel, 'Divergência identificada — ação manual necessária');
+  assert.equal(snap.headline, 'Divergência identificada — ação manual necessária');
+  assert.equal(snap.error, null);
   assert.equal(snap.localOnlyPendingUpload, true);
-  assert.equal(h.engine.getSnapshot().enabled, true);
+  assert.equal(h.engine.getSnapshot().enabled, false);
+  assert.equal(h.engine.getSnapshot().autoUploadMode, 'manual_only');
   h.assertNoWrites();
   h.controller.dispose();
   h.engine.dispose();
@@ -736,3 +740,45 @@ test('16. Tratamento individual de erros: OAuth cancelado, File ID inválido, no
   hBadSchema.controller.dispose();
   hBadSchema.engine.dispose();
 });
+
+test('17. Divergência 18 local / 0 Drive na inicialização e na releitura GET não dispara PATCH/POST, não marca erro e preserva todos os registros locais', async () => {
+  const local18 = createSampleData(18, 'local18');
+  const remoteEmptyRaw = await createRemoteJson(createEmptyBackupDataPayload(), 2);
+  const h = createHarness({
+    initialToken: 'mem-token-secret-18',
+    initialLinkedFile: {
+      fileId: OFFICIAL_BACKUP_FILE_ID,
+      fileName: OFFICIAL_BACKUP_FILENAME,
+      linkedAt: '2026-12-10T10:00:00.000Z',
+    },
+    localData: local18,
+    remoteRawText: remoteEmptyRaw,
+    defaultAutoSyncEnabled: true,
+  });
+
+  // Inicialização automática executa apenas GET
+  const initSnap = await h.controller.initializeOnAppOpen();
+  assert.equal(initSnap.state, 'CONFLICT_REQUIRES_ACTION');
+  assert.equal(initSnap.stateLabel, 'Divergência identificada — ação manual necessária');
+  assert.equal(initSnap.headline, 'Divergência identificada — ação manual necessária');
+  assert.equal(initSnap.error, null, 'Divergência local × Drive não deve ser tratada como erro');
+  assert.equal(initSnap.localRecordsCount, 18);
+  assert.equal(initSnap.remoteRecordsCount, 0);
+  assert.equal(initSnap.localOnlyPendingUpload, true);
+  assert.equal(Object.keys(h.getLocalData().performanceMap).length, 18);
+  h.assertNoWrites();
+
+  // Nova leitura GET explícita também não dispara PATCH nem POST
+  const rereadSnap = await h.controller.readAndValidateLinkedFile({ allowAutoPicker: false });
+  assert.equal(rereadSnap.state, 'CONFLICT_REQUIRES_ACTION');
+  assert.equal(rereadSnap.error, null);
+  assert.equal(rereadSnap.localRecordsCount, 18);
+  assert.equal(rereadSnap.remoteRecordsCount, 0);
+  assert.equal(h.calls.some((c) => c.method === 'PATCH'), false);
+  assert.equal(h.calls.some((c) => c.method === 'POST'), false);
+  assert.equal(Object.keys(h.getLocalData().performanceMap).length, 18);
+
+  h.controller.dispose();
+  h.engine.dispose();
+});
+
