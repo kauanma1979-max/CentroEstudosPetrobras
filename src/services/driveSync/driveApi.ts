@@ -30,6 +30,9 @@ export type DriveApiErrorCode =
   | 'RENAME_VERIFICATION_FAILED'
   | 'UNAUTHORIZED_FILE_ID'
   | 'INTEGRITY_MISMATCH'
+  | 'CONFLICT'
+  | 'RATE_LIMITED'
+  | 'SERVER_ERROR'
   | 'NETWORK_ERROR'
   | 'HTTP_ERROR';
 
@@ -107,6 +110,27 @@ async function performAuthorizedRequest(
         'NOT_FOUND',
         'O arquivo vinculado não foi encontrado no Google Drive (HTTP 404). Verifique se ele foi movido ou excluído.',
         404
+      );
+    }
+    if (response.status === 409) {
+      throw new DriveApiError(
+        'CONFLICT',
+        'Conflito de versão reportado pela API do Google Drive (HTTP 409). Releia o arquivo remoto e reconcilie as alterações.',
+        409
+      );
+    }
+    if (response.status === 429) {
+      throw new DriveApiError(
+        'RATE_LIMITED',
+        'Limite temporário de requisições da API do Google Drive atingido (HTTP 429). As alterações locais foram preservadas para nova tentativa.',
+        429
+      );
+    }
+    if (response.status >= 500 && response.status < 600) {
+      throw new DriveApiError(
+        'SERVER_ERROR',
+        `Serviço do Google Drive temporariamente indisponível (HTTP ${response.status}). As alterações locais foram preservadas para nova tentativa.`,
+        response.status
       );
     }
     throw new DriveApiError(

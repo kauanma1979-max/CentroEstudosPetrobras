@@ -11,6 +11,8 @@ import type {
   BackupValidationResult,
   ComparativeStructureAuditRow,
   DetectedBackupFormat,
+  DriveOperationStateSnapshot,
+  DriveWriteOperationStatus,
   LocalStorageAuditResult,
   LocalStructureAuditRow,
   LocalVsDriveAuditReport,
@@ -1124,9 +1126,169 @@ export function inspectLocalProgressStorage(options?: {
   return inspectLocalProgressStorageInternal(storage).audit;
 }
 
+export interface BackupSyncStageCopy {
+  stageLabel: string;
+  pageSubtitle: string;
+  card3Subtitle: string;
+  comparativeSubtitle: string;
+  writeStatusLabel: string;
+  readingTrackStatus: string;
+  regularizationTrackStatus: string;
+  auditTrackStatus: string;
+}
+
+export function createInitialDriveOperationState(): DriveOperationStateSnapshot {
+  return {
+    writeStatus: 'none_in_session',
+    lastOperationType: 'idle',
+    lastOperationAt: null,
+    fileId: null,
+    remoteFormatStatus: 'unknown',
+    summary: 'Estado da gravação não confirmado',
+  };
+}
+
+export function formatDriveOperationStatusNote(
+  writeStatus: DriveWriteOperationStatus,
+  completedAt?: string | null
+): string {
+  const timeSuffix = completedAt ? ` (registrada em ${completedAt})` : '';
+  switch (writeStatus) {
+    case 'regularization_verified':
+      return `Última operação confirmada no Drive: regularização estrutural concluída via PATCH (?uploadType=media) e revalidada via GET${timeSuffix}. Esta auditoria comparativa apenas inspecionou o estado revalidado — nenhuma chave do localStorage foi alterada e nenhum dado foi restaurado.`;
+    case 'rename_verified':
+      return `Última operação confirmada no Drive: renomeação de metadados concluída via PATCH e revalidada via GET${timeSuffix}. Nenhuma chave do localStorage foi alterada e nenhum dado foi restaurado.`;
+    case 'read_only_verified':
+      return `Leitura comparativa executada somente via GET${timeSuffix}; nenhuma gravação (PATCH/POST) foi disparada nesta operação. Nenhuma chave do localStorage foi alterada e nenhum dado foi restaurado.`;
+    case 'unconfirmed':
+    case 'none_in_session':
+    default:
+      return 'Estado da gravação não confirmado. Nenhuma chave do localStorage foi alterada e nenhum dado foi restaurado por esta auditoria.';
+  }
+}
+
+export function resolveBackupSyncStageCopy(
+  state: DriveOperationStateSnapshot,
+  hasComparativeAudit: boolean
+): BackupSyncStageCopy {
+  const auditTrackStatus = hasComparativeAudit
+    ? 'Comparação concluída na sessão (GET)'
+    : 'Aguardando leitura comparativa (GET)';
+
+  if (
+    state.writeStatus === 'regularization_verified' &&
+    state.remoteFormatStatus === 'official_v1_verified'
+  ) {
+    return {
+      stageLabel: 'Regularização estrutural concluída',
+      pageSubtitle:
+        'Etapa atual: regularização estrutural concluída e revalidada via GET nesta sessão. O arquivo oficial CENTRAL_DE_PROVAS_BACKUP.json está no formato v1 (app: "central-de-provas", schemaVersion: 1), sem alterações no localStorage e com sincronização automática desativada.',
+      card3Subtitle:
+        'Regularização estrutural gravada via PATCH (?uploadType=media) e revalidada via GET nesta sessão. Novas consultas pelo botão ao lado executam apenas leitura (GET), sem alterar o localStorage.',
+      comparativeSubtitle:
+        'Compara as 7 chaves oficiais de progresso deste navegador (excluindo exam_intel_sidebar_collapsed_v1) com o estado mais recente de CENTRAL_DE_PROVAS_BACKUP.json obtido via GET após a regularização.',
+      writeStatusLabel: 'Gravação concluída e revalidada (PATCH + GET)',
+      readingTrackStatus: 'Validado via GET pós-gravação',
+      regularizationTrackStatus: 'Concluída e revalidada (PATCH + GET)',
+      auditTrackStatus,
+    };
+  }
+
+  if (state.writeStatus === 'rename_verified') {
+    return {
+      stageLabel: 'Homologação de leitura (renomeação confirmada)',
+      pageSubtitle:
+        'Etapa atual: renomeação de metadados confirmada via PATCH e revalidada via GET nesta sessão. As consultas de validação estrutural e auditoria comparativa executam apenas leitura (GET), sem sincronização automática.',
+      card3Subtitle:
+        'Consulta sob demanda (GET) na API v3 do Google Drive para validar o envelope v1 e o SHA-256. A última gravação confirmada nesta sessão foi a renomeação de metadados no Card 4.',
+      comparativeSubtitle:
+        'Compara as 7 chaves oficiais de progresso deste navegador (excluindo exam_intel_sidebar_collapsed_v1) com o arquivo vinculado no Google Drive (leitura via GET).',
+      writeStatusLabel: 'Renomeação concluída e revalidada (PATCH + GET)',
+      readingTrackStatus:
+        state.remoteFormatStatus === 'official_v1_verified'
+          ? 'Validado via GET (v1)'
+          : 'Aguardando validação via GET',
+      regularizationTrackStatus:
+        state.remoteFormatStatus === 'official_v1_verified'
+          ? 'Envelope oficial v1 verificado'
+          : 'Aguardando verificação via GET',
+      auditTrackStatus,
+    };
+  }
+
+  if (
+    state.writeStatus === 'read_only_verified' &&
+    state.remoteFormatStatus === 'official_v1_verified'
+  ) {
+    return {
+      stageLabel: 'Regularização estrutural verificada (leitura atual)',
+      pageSubtitle:
+        'Etapa atual: leitura ao vivo (GET) confirmou que CENTRAL_DE_PROVAS_BACKUP.json já está regularizado no formato oficial v1 (app: "central-de-provas", schemaVersion: 1). Nenhuma gravação foi executada nesta sessão e a sincronização automática permanece desativada.',
+      card3Subtitle:
+        'Leitura e validação mais recente executada via GET na API v3 do Google Drive. O envelope oficial v1 está confirmado sem nova gravação nesta sessão e sem alterar o localStorage.',
+      comparativeSubtitle:
+        'Compara as 7 chaves oficiais de progresso deste navegador (excluindo exam_intel_sidebar_collapsed_v1) com o arquivo oficial v1 lido via GET nesta sessão.',
+      writeStatusLabel: 'Sem gravação nesta sessão (leitura GET confirmada)',
+      readingTrackStatus: 'Concluída via GET (v1 válido)',
+      regularizationTrackStatus: 'Concluída (confirmada via leitura GET)',
+      auditTrackStatus,
+    };
+  }
+
+  if (
+    state.writeStatus === 'read_only_verified' &&
+    state.remoteFormatStatus === 'legacy_or_incompatible'
+  ) {
+    return {
+      stageLabel: 'Homologação de leitura (regularização pendente)',
+      pageSubtitle:
+        'Etapa de homologação de leitura: a leitura ao vivo (GET) identificou que CENTRAL_DE_PROVAS_BACKUP.json ainda está em formato legado ou incompleto. Nenhuma gravação foi executada nesta sessão.',
+      card3Subtitle:
+        'Consulta atual executada via GET na API v3 do Google Drive (sem gravação). Para o File ID autorizado e vazio, a regularização estrutural pode ser executada explicitamente abaixo.',
+      comparativeSubtitle:
+        'Compara as 7 chaves oficiais de progresso deste navegador (excluindo exam_intel_sidebar_collapsed_v1) com o conteúdo atual do Drive lido via GET.',
+      writeStatusLabel: 'Sem gravação nesta sessão (leitura GET confirmada)',
+      readingTrackStatus: 'Concluída via GET (formato legado)',
+      regularizationTrackStatus: 'Pendente (arquivo legado/incompleto)',
+      auditTrackStatus,
+    };
+  }
+
+  if (state.writeStatus === 'unconfirmed') {
+    return {
+      stageLabel: 'Estado da gravação não confirmado',
+      pageSubtitle:
+        'Estado da gravação não confirmado: a última tentativa de operação no Google Drive não foi concluída com revalidação completa. Execute uma leitura ao vivo (GET) em "Ler e validar backup" antes de qualquer nova ação.',
+      card3Subtitle:
+        'Estado da gravação não confirmado. Execute "Ler e validar backup" (GET) para verificar o conteúdo real no Google Drive.',
+      comparativeSubtitle:
+        'Compara as 7 chaves oficiais de progresso deste navegador (excluindo exam_intel_sidebar_collapsed_v1) com o arquivo no Drive via GET. Estado da gravação anterior não confirmado.',
+      writeStatusLabel: 'Estado da gravação não confirmado',
+      readingTrackStatus: 'Releitura GET recomendada',
+      regularizationTrackStatus: 'Estado da gravação não confirmado',
+      auditTrackStatus,
+    };
+  }
+
+  return {
+    stageLabel: 'Homologação de leitura e regularização estrutural',
+    pageSubtitle:
+      'Etapa atual: regularização estrutural do arquivo oficial CENTRAL_DE_PROVAS_BACKUP.json e auditoria comparativa local × Drive. Conecte sua conta Google e execute uma leitura ao vivo (GET) para confirmar o estado real do arquivo — a interface não assume sucesso a partir de estado anterior. Sincronização automática desativada.',
+    card3Subtitle:
+      'Consulta sob demanda (GET) na API v3 do Google Drive para validar o envelope v1 e o SHA-256. Nenhuma gravação é disparada automaticamente.',
+    comparativeSubtitle:
+      'Compara as 7 chaves oficiais de progresso deste navegador (excluindo exam_intel_sidebar_collapsed_v1) com o arquivo vinculado no Google Drive via GET.',
+    writeStatusLabel: 'Estado da gravação não confirmado',
+    readingTrackStatus: 'Aguardando leitura GET na sessão',
+    regularizationTrackStatus: 'Aguardando confirmação via GET',
+    auditTrackStatus,
+  };
+}
+
 /**
- * Executa auditoria comparativa 100% somente leitura entre o localStorage atual (7 chaves)
- * e o arquivo JSON obtido do Google Drive via GET.
+ * Executa auditoria comparativa entre o localStorage atual (7 chaves)
+ * e o arquivo JSON obtido do Google Drive via GET, mantendo mensagens coerentes
+ * com o estado real do envelope remoto e da última operação executada.
  */
 export function auditLocalVsDriveBackup(input: {
   fileId: string;
@@ -1135,6 +1297,10 @@ export function auditLocalVsDriveBackup(input: {
   remoteRawText: string;
   remoteParsedJson: unknown;
   storage?: ReadOnlyStorageLike;
+  operationContext?: {
+    writeStatus: DriveWriteOperationStatus;
+    completedAt?: string | null;
+  };
 }): LocalVsDriveAuditReport {
   const auditedAt = new Date().toISOString();
   const storage = input.storage ?? resolveDefaultReadOnlyStorage();
@@ -1189,12 +1355,28 @@ export function auditLocalVsDriveBackup(input: {
     });
   }
 
+  const allSevenRemoteValid = rows.every(
+    (r) => r.remoteState !== 'ausente' && r.remoteState !== 'invalida'
+  );
+  const remoteEnvelopeOfficial = Boolean(
+    remoteRoot &&
+      remoteRoot.app === EXPECTED_APP_ID &&
+      remoteRoot.schemaVersion === EXPECTED_SCHEMA_VERSION &&
+      allSevenRemoteValid
+  );
+
+  const writeStatus: DriveWriteOperationStatus =
+    input.operationContext?.writeStatus ?? 'read_only_verified';
+  const operationStatusNote = formatDriveOperationStatusNote(
+    writeStatus,
+    input.operationContext?.completedAt
+  );
+
   const totalLocalRecords = localBundle.audit.totalRecords;
   const hasLocalDataToPreserve = totalLocalRecords > 0;
   const remoteIsEmpty = totalRemoteRecords === 0;
   const remoteIsIncomplete =
-    rows.some((r) => r.remoteState === 'ausente' || r.remoteState === 'invalida') ||
-    rows.some((r) => r.hasLocalOnlyData);
+    !remoteEnvelopeOfficial || rows.some((r) => r.hasLocalOnlyData);
 
   const anyLocalOnly = rows.some((r) => r.hasLocalOnlyData);
   const anyRemoteOnly = rows.some((r) => r.hasRemoteOnlyData);
@@ -1204,17 +1386,35 @@ export function auditLocalVsDriveBackup(input: {
   let safeRecommendation: string;
 
   if (hasLocalDataToPreserve && remoteIsEmpty) {
+    const remoteFormatDesc = remoteEnvelopeOfficial
+      ? 'envelope oficial v1 com 7 estruturas vazias'
+      : 'formato legado/incompleto';
     conclusionTitle =
       'Atenção: o navegador atual possui dados reais de estudo e o backup no Drive está vazio';
-    conclusionDetail = `Existem ${totalLocalRecords} registro(s) salvos localmente nas estruturas do navegador (${localBundle.audit.existingKeyCount}/7 chaves presentes), enquanto o arquivo ${input.fileName} no Google Drive possui 0 registro(s) reconhecido(s) (formato legado/incompleto). Esses dados locais precisam ser preservados.`;
-    safeRecommendation =
-      'NÃO restaure o arquivo do Drive sobre o navegador. Primeiro garanta uma cópia de segurança local ("Backup JSON") e, somente após sua autorização explícita, gere/atualize o arquivo no Drive no formato oficial v1 (app: "central-de-provas") a partir dos dados locais preservados.';
+    conclusionDetail = `Existem ${totalLocalRecords} registro(s) salvos localmente nas estruturas do navegador (${localBundle.audit.existingKeyCount}/7 chaves presentes), enquanto o arquivo ${input.fileName} no Google Drive possui 0 registro(s) reconhecido(s) (${remoteFormatDesc}). Esses dados locais precisam ser preservados.`;
+    safeRecommendation = remoteEnvelopeOfficial
+      ? 'NÃO restaure o arquivo vazio do Drive sobre o navegador. O arquivo remoto já está regularizado no formato oficial v1 (app: "central-de-provas", schemaVersion: 1). Primeiro garanta uma cópia local ("Backup JSON") e aguarde sua autorização explícita antes de enviar o progresso local para o Drive.'
+      : 'NÃO restaure o arquivo do Drive sobre o navegador. Primeiro garanta uma cópia de segurança local ("Backup JSON") e, somente após sua autorização explícita, regularize/atualize o arquivo no Drive no formato oficial v1 (app: "central-de-provas") a partir dos dados locais preservados.';
   } else if (!hasLocalDataToPreserve && remoteIsEmpty) {
-    conclusionTitle =
-      'Sem registros locais nem remotos nas sete estruturas de progresso';
-    conclusionDetail = `Tanto o navegador atual (${totalLocalRecords} registro(s)) quanto o arquivo ${input.fileName} no Google Drive (${totalRemoteRecords} registro(s)) estão vazios nas 7 estruturas auditadas.`;
-    safeRecommendation =
-      'Se você possui progresso salvo em outro computador ou navegador, abra esse ambiente e exporte/valide os dados antes de gravar no Drive. Caso deseje apenas regularizar o arquivo vazio do Drive para o formato oficial v1, aguarde a etapa de migração autorizada.';
+    if (writeStatus === 'regularization_verified' && remoteEnvelopeOfficial) {
+      conclusionTitle =
+        'Regularização estrutural concluída — envelope oficial v1 pronto e sem registros';
+      conclusionDetail = `Tanto o navegador atual (${totalLocalRecords} registro(s)) quanto o arquivo ${input.fileName} no Google Drive (${totalRemoteRecords} registro(s)) estão vazios nas 7 estruturas auditadas. A releitura via GET confirmou o envelope oficial v1 (app: "central-de-provas", schemaVersion: 1).`;
+      safeRecommendation =
+        'A regularização estrutural foi concluída e revalidada; não é necessário executar nova migração. Se você possui progresso salvo em outro computador ou navegador, abra esse ambiente e exporte/valide os dados antes de qualquer futura gravação no Drive.';
+    } else if (remoteEnvelopeOfficial) {
+      conclusionTitle =
+        'Envelope oficial v1 confirmado — sem registros locais nem remotos';
+      conclusionDetail = `Tanto o navegador atual (${totalLocalRecords} registro(s)) quanto o arquivo ${input.fileName} no Google Drive (${totalRemoteRecords} registro(s)) estão vazios nas 7 estruturas auditadas. A leitura atual via GET confirmou que o arquivo já está no formato oficial v1 (app: "central-de-provas", schemaVersion: 1).`;
+      safeRecommendation =
+        'O arquivo no Drive já está regularizado no formato oficial v1; não é necessária nova migração. Se você possui progresso salvo em outro computador ou navegador, abra esse ambiente e exporte/valide os dados antes de gravar no Drive.';
+    } else {
+      conclusionTitle =
+        'Sem registros locais nem remotos nas sete estruturas de progresso';
+      conclusionDetail = `Tanto o navegador atual (${totalLocalRecords} registro(s)) quanto o arquivo ${input.fileName} no Google Drive (${totalRemoteRecords} registro(s)) estão vazios nas 7 estruturas auditadas, e o envelope remoto ainda está em formato legado ou incompleto.`;
+      safeRecommendation =
+        'Se você possui progresso salvo em outro computador ou navegador, abra esse ambiente e exporte/valide os dados antes de gravar no Drive. Caso deseje adequar o arquivo vazio do Drive para o formato oficial v1, utilize a regularização estrutural autorizada no Card 3.';
+    }
   } else if (anyLocalOnly && !anyRemoteOnly) {
     conclusionTitle =
       'O navegador local está mais completo que o arquivo no Google Drive';
@@ -1237,16 +1437,20 @@ export function auditLocalVsDriveBackup(input: {
     conclusionTitle =
       'Dados locais e backup no Google Drive estão equivalentes nas sete estruturas';
     conclusionDetail = `Local (${totalLocalRecords} registro(s)) e Drive (${totalRemoteRecords} registro(s)) possuem o mesmo conteúdo nas 7 estruturas auditadas.`;
-    safeRecommendation =
-      remoteIsIncomplete
-        ? 'O conteúdo das coleções coincide, restando apenas regularizar o envelope v1 (app: "central-de-provas") quando você autorizar.'
-        : 'Nenhuma ação corretiva urgente é necessária; os dados locais e remotos estão alinhados.';
+    safeRecommendation = !remoteEnvelopeOfficial
+      ? 'O conteúdo das coleções coincide, restando apenas regularizar o envelope v1 (app: "central-de-provas") quando você autorizar.'
+      : 'Nenhuma ação corretiva é necessária; o envelope oficial v1 está válido e os dados locais e remotos estão alinhados.';
   }
 
   const plainTextLines = [
-    '=== AUDITORIA COMPARATIVA: DADOS LOCAIS (localStorage) x GOOGLE DRIVE (SOMENTE LEITURA) ===',
+    '=== AUDITORIA COMPARATIVA: DADOS LOCAIS (localStorage) x GOOGLE DRIVE ===',
     `Data da auditoria: ${auditedAt}`,
     `Arquivo no Drive: ${input.fileName} (File ID: ${input.fileId})`,
+    `Formato do envelope remoto (leitura atual): ${
+      remoteEnvelopeOfficial
+        ? 'Oficial v1 (app="central-de-provas", schemaVersion=1)'
+        : 'Legado ou incompleto'
+    }`,
     `Última modificação no Drive: ${input.remoteModifiedTime ?? 'Não informada'} | Tamanho: ${remoteFileSizeBytes} bytes`,
     `Chaves localStorage existentes (das 7 auditadas): ${localBundle.audit.existingKeyCount}/7 (excluída preferência de UI: ${EXCLUDED_UI_PREF_KEYS.join(', ')})`,
     `Total de registros locais: ${totalLocalRecords}`,
@@ -1265,8 +1469,8 @@ export function auditLocalVsDriveBackup(input: {
     'RECOMENDAÇÃO SEGURA:',
     `- ${safeRecommendation}`,
     '',
-    'PROTEÇÃO GARANTIDA:',
-    '- Nenhuma chave do localStorage foi alterada, nenhum dado foi restaurado, nenhum PATCH/POST foi executado no Drive e a autenticação OAuth permaneceu inalterada.',
+    'ESTADO DA ÚLTIMA OPERAÇÃO NO DRIVE:',
+    `- ${operationStatusNote}`,
   ];
 
   return {
@@ -1282,6 +1486,9 @@ export function auditLocalVsDriveBackup(input: {
     hasLocalDataToPreserve,
     remoteIsEmpty,
     remoteIsIncomplete,
+    remoteEnvelopeOfficial,
+    writeStatus,
+    operationStatusNote,
     conclusionTitle,
     conclusionDetail,
     safeRecommendation,

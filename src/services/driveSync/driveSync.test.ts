@@ -41,8 +41,10 @@ import {
   buildRegularizedEmptyLegacyBackupJson,
   canonicalJsonStringify,
   computeBackupDataSha256,
+  createInitialDriveOperationState,
   diagnoseIncompatibleBackup,
   inspectLocalProgressStorage,
+  resolveBackupSyncStageCopy,
   validateAndSummarizeBackup,
 } from './backupService';
 import type { BackupDataPayload } from './types';
@@ -1222,6 +1224,154 @@ test('executeAuthorizedEmptyLegacyRegularization executes safe GET -> PATCH ?upl
     res.markdownReport.includes('| Sincronização automática ativada | NÃO |')
   );
 });
+
+test('resolveBackupSyncStageCopy distinguishes reading, regularization, and unconfirmed states', () => {
+  const initial = createInitialDriveOperationState();
+  const initialCopy = resolveBackupSyncStageCopy(initial, false);
+  assert.equal(initialCopy.writeStatusLabel, 'Estado da gravação não confirmado');
+  assert.equal(
+    initialCopy.regularizationTrackStatus,
+    'Aguardando confirmação via GET'
+  );
+
+  const unconfirmedCopy = resolveBackupSyncStageCopy(
+    {
+      ...initial,
+      writeStatus: 'unconfirmed',
+      lastOperationType: 'structural_regularization',
+    },
+    false
+  );
+  assert.equal(unconfirmedCopy.stageLabel, 'Estado da gravação não confirmado');
+  assert.equal(unconfirmedCopy.writeStatusLabel, 'Estado da gravação não confirmado');
+
+  const regularizedCopy = resolveBackupSyncStageCopy(
+    {
+      writeStatus: 'regularization_verified',
+      lastOperationType: 'structural_regularization',
+      lastOperationAt: '2026-12-10T14:00:00.000Z',
+      fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+      remoteFormatStatus: 'official_v1_verified',
+      summary: 'Regularização concluída.',
+    },
+    true
+  );
+  assert.equal(regularizedCopy.stageLabel, 'Regularização estrutural concluída');
+  assert.ok(regularizedCopy.card3Subtitle.includes('PATCH (?uploadType=media)'));
+  assert.equal(
+    regularizedCopy.pageSubtitle.includes('sem gravar, criar ou sobrescrever'),
+    false
+  );
+  assert.equal(
+    regularizedCopy.auditTrackStatus,
+    'Comparação concluída na sessão (GET)'
+  );
+
+  const readOfficialCopy = resolveBackupSyncStageCopy(
+    {
+      writeStatus: 'read_only_verified',
+      lastOperationType: 'read_validation',
+      lastOperationAt: '2026-12-10T15:00:00.000Z',
+      fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+      remoteFormatStatus: 'official_v1_verified',
+      summary: 'Validado via GET.',
+    },
+    true
+  );
+  assert.ok(readOfficialCopy.stageLabel.includes('Regularização estrutural verificada'));
+  assert.ok(readOfficialCopy.pageSubtitle.includes('Nenhuma gravação foi executada nesta sessão'));
+
+  const readLegacyCopy = resolveBackupSyncStageCopy(
+    {
+      writeStatus: 'read_only_verified',
+      lastOperationType: 'read_validation',
+      lastOperationAt: '2026-12-10T15:00:00.000Z',
+      fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+      remoteFormatStatus: 'legacy_or_incompatible',
+      summary: 'Legado.',
+    },
+    false
+  );
+  assert.ok(readLegacyCopy.stageLabel.includes('Homologação de leitura'));
+  assert.ok(readLegacyCopy.regularizationTrackStatus.includes('Pendente'));
+});
+
+test('auditLocalVsDriveBackup aligns recommendation and write note with verified regularization and unconfirmed states', () => {
+  const emptyStorage = {
+    getItem: () => null,
+  };
+  const officialEmptyBackup = {
+    app: 'central-de-provas',
+    schemaVersion: 1,
+    revision: 1,
+    updatedAt: '2026-12-10T14:00:00.000Z',
+    installationId: 'inst-1',
+    data: {
+      customQuestions: [],
+      performanceMap: {},
+      studentAttempts: [],
+      reasoningOverrides: {},
+      studiesMap: {},
+      simuladoAttempts: [],
+      cesgranrio14StudyMap: {},
+    },
+  };
+  const raw = JSON.stringify(officialEmptyBackup);
+
+  const afterRegularization = auditLocalVsDriveBackup({
+    fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    remoteModifiedTime: '2026-12-10T14:00:00.000Z',
+    remoteRawText: raw,
+    remoteParsedJson: officialEmptyBackup,
+    storage: emptyStorage,
+    operationContext: {
+      writeStatus: 'regularization_verified',
+      completedAt: '2026-12-10T14:00:00.000Z',
+    },
+  });
+
+  assert.equal(afterRegularization.remoteEnvelopeOfficial, true);
+  assert.equal(afterRegularization.writeStatus, 'regularization_verified');
+  assert.equal(
+    afterRegularization.safeRecommendation
+      .toLowerCase()
+      .includes('aguarde a etapa de migração autorizada'),
+    false
+  );
+  assert.ok(
+    afterRegularization.operationStatusNote.includes('PATCH (?uploadType=media)')
+  );
+  assert.ok(afterRegularization.operationStatusNote.includes('GET'));
+  assert.equal(
+    afterRegularization.plainTextReport.includes('nenhum PATCH/POST foi executado'),
+    false
+  );
+  assert.ok(
+    afterRegularization.plainTextReport.includes('PATCH (?uploadType=media)')
+  );
+
+  const unconfirmed = auditLocalVsDriveBackup({
+    fileId: AUTHORIZED_EMPTY_LEGACY_FILE_ID,
+    fileName: OFFICIAL_BACKUP_FILENAME,
+    remoteModifiedTime: '2026-12-10T14:00:00.000Z',
+    remoteRawText: raw,
+    remoteParsedJson: officialEmptyBackup,
+    storage: emptyStorage,
+    operationContext: {
+      writeStatus: 'unconfirmed',
+    },
+  });
+
+  assert.equal(unconfirmed.writeStatus, 'unconfirmed');
+  assert.ok(
+    unconfirmed.operationStatusNote.includes('Estado da gravação não confirmado')
+  );
+  assert.ok(
+    unconfirmed.plainTextReport.includes('Estado da gravação não confirmado')
+  );
+});
+
 
 
 

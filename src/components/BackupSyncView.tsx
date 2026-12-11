@@ -1,13 +1,19 @@
 import React, { Component, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowRight,
   Check,
   CheckCircle2,
+  Clock,
+  Cloud,
+  CloudOff,
   Copy,
+  Download,
   ExternalLink,
   FileCheck2,
   FolderSearch,
+  GitMerge,
   KeyRound,
   LogOut,
   RefreshCw,
@@ -49,18 +55,25 @@ import {
   AUTHORIZED_EMPTY_LEGACY_FILE_ID,
   BackupValidationError,
   auditLocalVsDriveBackup,
+  computeSha256Hex,
+  createInitialDriveOperationState,
   diagnoseIncompatibleBackup,
   inspectLocalProgressStorage,
+  resolveBackupSyncStageCopy,
   validateAndSummarizeBackup,
 } from '../services/driveSync/backupService';
+import type { DriveAutoSyncEngine } from '../services/driveSync/autoSyncEngine';
 import type {
+  AutoSyncStateSnapshot,
   AuthorizedBackupRegularizationResult,
   BackupCompatibilityDiagnostic,
   BackupValidationResult,
   DriveBackupRenameCandidate,
   DriveBackupRenameResult,
+  DriveOperationStateSnapshot,
   DriveRemoteFileMetadata,
   DriveSelectedFileMetadata,
+  DriveWriteOperationStatus,
   GoogleAuthStateSnapshot,
   LocalStorageAuditResult,
   LocalVsDriveAuditReport,
@@ -168,15 +181,32 @@ class BackupSyncErrorBoundary extends Component<
   }
 }
 
-export function BackupSyncView() {
+export interface BackupSyncViewProps {
+  syncEngine?: DriveAutoSyncEngine | null;
+  autoSyncState?: AutoSyncStateSnapshot | null;
+}
+
+export function BackupSyncView({
+  syncEngine = null,
+  autoSyncState = null,
+}: BackupSyncViewProps) {
   return (
     <BackupSyncErrorBoundary>
-      <BackupSyncViewContent />
+      <BackupSyncViewContent
+        syncEngine={syncEngine}
+        autoSyncState={autoSyncState}
+      />
     </BackupSyncErrorBoundary>
   );
 }
 
-function BackupSyncViewContent() {
+function BackupSyncViewContent({
+  syncEngine,
+  autoSyncState,
+}: {
+  syncEngine: DriveAutoSyncEngine | null;
+  autoSyncState: AutoSyncStateSnapshot | null;
+}) {
   const [authState, setAuthState] = useState<GoogleAuthStateSnapshot>(() =>
     getAuthStateSnapshot()
   );
@@ -199,6 +229,14 @@ function BackupSyncViewContent() {
     useState<AuthorizedBackupRegularizationResult | null>(null);
   const [regularizationReportCopied, setRegularizationReportCopied] =
     useState(false);
+  const [operationState, setOperationState] =
+    useState<DriveOperationStateSnapshot>(() =>
+      createInitialDriveOperationState()
+    );
+  const stageCopy = resolveBackupSyncStageCopy(
+    operationState,
+    Boolean(comparativeAudit)
+  );
 
   const [busyAction, setBusyAction] = useState<
     'auth' | 'picker' | 'read' | 'regularize' | 'legacy-inspect' | 'rename' | null
@@ -357,10 +395,14 @@ function BackupSyncViewContent() {
   useEffect(() => {
     if (!authState.connected) return;
     const interval = window.setInterval(() => {
-      setAuthState(getAuthStateSnapshot());
+      const next = getAuthStateSnapshot();
+      setAuthState(next);
+      if (!next.connected) {
+        syncEngine?.notifyAuthDisconnected();
+      }
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [authState.connected]);
+  }, [authState.connected, syncEngine]);
 
   const handleConnectGoogle = async () => {
     setBusyAction('auth');
@@ -376,6 +418,7 @@ function BackupSyncViewContent() {
           message:
             'Autorização Google Drive concedida com sucesso. Token mantido apenas em memória.',
         });
+        void syncEngine?.notifyAuthConnected();
       }
     } catch (err) {
       setAuthState(getAuthStateSnapshot());
@@ -397,6 +440,7 @@ function BackupSyncViewContent() {
       await disconnectGoogleDrive(true);
       setAuthState(getAuthStateSnapshot());
       setPickerDiagnostic(null);
+      syncEngine?.notifyAuthDisconnected();
       setFeedback({
         type: 'info',
         message:
@@ -435,8 +479,11 @@ function BackupSyncViewContent() {
       setRemoteMeta(null);
       setValidationResult(null);
       setCompatibilityDiagnostic(null);
+      setComparativeAudit(null);
       setRegularizationResult(null);
+      setOperationState(createInitialDriveOperationState());
       setPickerDiagnostic(null);
+      syncEngine?.notifyLinkedFileChanged();
       setFeedback({
         type: 'success',
         message: `Arquivo oficial "${selected.fileName}" selecionado (File ID capturado). Nenhuma alteração foi feita no arquivo.`,
@@ -489,6 +536,8 @@ function BackupSyncViewContent() {
     setCompatibilityDiagnostic(null);
     setComparativeAudit(null);
     setRegularizationResult(null);
+    setOperationState(createInitialDriveOperationState());
+    syncEngine?.notifyLinkedFileChanged();
     setFeedback({
       type: 'info',
       message:
@@ -521,15 +570,8 @@ function BackupSyncViewContent() {
     setLocalAudit(inspectLocalProgressStorage());
     try {
       const remote = await readOfficialBackupFromDrive(linkedFile.fileId, token);
+      const readAt = new Date().toISOString();
       setRemoteMeta(remote.metadata);
-      const comparison = auditLocalVsDriveBackup({
-        fileId: remote.metadata.id,
-        fileName: remote.metadata.name,
-        remoteModifiedTime: remote.metadata.modifiedTime,
-        remoteRawText: remote.rawText,
-        remoteParsedJson: remote.parsedJson,
-      });
-      setComparativeAudit(comparison);
 
       try {
         const result = await validateAndSummarizeBackup({
@@ -537,17 +579,81 @@ function BackupSyncViewContent() {
           fileName: remote.metadata.name,
           parsedJson: remote.parsedJson,
         });
+        const preserveVerifiedWrite =
+          operationState.fileId === remote.metadata.id &&
+          (operationState.writeStatus === 'regularization_verified' ||
+            operationState.writeStatus === 'rename_verified');
+        const nextWriteStatus: DriveWriteOperationStatus = preserveVerifiedWrite
+          ? operationState.writeStatus
+          : 'read_only_verified';
+        const effectiveTimestamp = preserveVerifiedWrite
+          ? operationState.lastOperationAt ?? readAt
+          : readAt;
+
+        const comparison = auditLocalVsDriveBackup({
+          fileId: remote.metadata.id,
+          fileName: remote.metadata.name,
+          remoteModifiedTime: remote.metadata.modifiedTime,
+          remoteRawText: remote.rawText,
+          remoteParsedJson: remote.parsedJson,
+          operationContext: {
+            writeStatus: nextWriteStatus,
+            completedAt: effectiveTimestamp,
+          },
+        });
+
+        setComparativeAudit(comparison);
         setValidationResult(result);
         setCompatibilityDiagnostic(null);
+        if (!preserveVerifiedWrite) {
+          setRegularizationResult(null);
+        }
+        setOperationState({
+          writeStatus: nextWriteStatus,
+          lastOperationType: 'read_validation',
+          lastOperationAt: effectiveTimestamp,
+          fileId: remote.metadata.id,
+          remoteFormatStatus: 'official_v1_verified',
+          summary:
+            nextWriteStatus === 'regularization_verified'
+              ? 'Regularização estrutural confirmada e revalidada via GET.'
+              : nextWriteStatus === 'rename_verified'
+              ? 'Renomeação de metadados confirmada e envelope v1 validado via GET.'
+              : 'Leitura e validação via GET confirmaram o envelope oficial v1.',
+        });
+        if (syncEngine) {
+          const rawSha256 = await computeSha256Hex(remote.rawText);
+          syncEngine.recordVerifiedRemoteBaseline({
+            fileId: remote.metadata.id,
+            fileName: remote.metadata.name,
+            revision: result.envelope.revision,
+            data: result.envelope.data,
+            dataSha256: result.computedSha256,
+            rawSha256,
+            modifiedTime: remote.metadata.modifiedTime ?? null,
+            verifiedAt: readAt,
+          });
+        }
         setFeedback({
           type: 'success',
           message:
             result.sha256Status === 'verified'
-              ? `Arquivo "${result.fileName}" lido, validado com SHA-256 e comparado com os dados locais.`
-              : `Arquivo "${result.fileName}" lido, validado (${result.summary.totalItemsCount} registro(s)) e comparado com os dados locais.`,
+              ? `Arquivo "${result.fileName}" lido via GET, validado com SHA-256 e comparado com os dados locais.`
+              : `Arquivo "${result.fileName}" lido via GET, validado (${result.summary.totalItemsCount} registro(s)) e comparado com os dados locais.`,
         });
       } catch (validationErr) {
         if (validationErr instanceof BackupValidationError) {
+          const comparison = auditLocalVsDriveBackup({
+            fileId: remote.metadata.id,
+            fileName: remote.metadata.name,
+            remoteModifiedTime: remote.metadata.modifiedTime,
+            remoteRawText: remote.rawText,
+            remoteParsedJson: remote.parsedJson,
+            operationContext: {
+              writeStatus: 'read_only_verified',
+              completedAt: readAt,
+            },
+          });
           const diag = await diagnoseIncompatibleBackup({
             fileId: remote.metadata.id,
             fileName: remote.metadata.name,
@@ -556,8 +662,18 @@ function BackupSyncViewContent() {
             errorCode: validationErr.code,
             errorMessage: validationErr.message,
           });
+          setComparativeAudit(comparison);
           setValidationResult(null);
+          setRegularizationResult(null);
           setCompatibilityDiagnostic(diag);
+          setOperationState({
+            writeStatus: 'read_only_verified',
+            lastOperationType: 'read_validation',
+            lastOperationAt: readAt,
+            fileId: remote.metadata.id,
+            remoteFormatStatus: 'legacy_or_incompatible',
+            summary: validationErr.message,
+          });
           setFeedback({
             type: 'error',
             message: `${validationErr.message} Diagnóstico e auditoria comparativa (somente leitura) exibidos abaixo.`,
@@ -573,6 +689,13 @@ function BackupSyncViewContent() {
       setValidationResult(null);
       setCompatibilityDiagnostic(null);
       setComparativeAudit(null);
+      setRegularizationResult(null);
+      setOperationState((prev) => ({
+        ...prev,
+        writeStatus: 'unconfirmed',
+        remoteFormatStatus: 'unknown',
+        summary: 'Estado da gravação não confirmado',
+      }));
       setFeedback({
         type: 'error',
         message:
@@ -629,8 +752,31 @@ function BackupSyncViewContent() {
           remoteModifiedTime: result.afterMetadata.modifiedTime,
           remoteRawText: result.afterRawText,
           remoteParsedJson: JSON.parse(result.afterRawText),
+          operationContext: {
+            writeStatus: 'regularization_verified',
+            completedAt: result.completedAt,
+          },
         })
       );
+      setOperationState({
+        writeStatus: 'regularization_verified',
+        lastOperationType: 'structural_regularization',
+        lastOperationAt: result.completedAt,
+        fileId: result.afterMetadata.id,
+        remoteFormatStatus: 'official_v1_verified',
+        summary:
+          'Regularização estrutural concluída via PATCH (?uploadType=media) e revalidada via GET.',
+      });
+      syncEngine?.recordVerifiedRemoteBaseline({
+        fileId: result.afterMetadata.id,
+        fileName: result.afterMetadata.name,
+        revision: result.afterValidation.envelope.revision,
+        data: result.afterValidation.envelope.data,
+        dataSha256: result.afterValidation.computedSha256,
+        rawSha256: result.afterRawSha256,
+        modifiedTime: result.afterMetadata.modifiedTime ?? null,
+        verifiedAt: result.completedAt,
+      });
       setFeedback({
         type: 'success',
         message: `Arquivo "${result.fileName}" (${result.fileId}) regularizado, gravado via PATCH ?uploadType=media e revalidado com SHA-256 sem alterar o localStorage.`,
@@ -640,12 +786,20 @@ function BackupSyncViewContent() {
         setAuthState(getAuthStateSnapshot());
       }
       setRegularizationResult(null);
+      setOperationState({
+        writeStatus: 'unconfirmed',
+        lastOperationType: 'structural_regularization',
+        lastOperationAt: new Date().toISOString(),
+        fileId: linkedFile.fileId,
+        remoteFormatStatus: 'unknown',
+        summary: 'Estado da gravação não confirmado',
+      });
       setFeedback({
         type: 'error',
         message:
           err instanceof Error
             ? err.message
-            : 'Falha ao regularizar ou validar o arquivo no Google Drive. Nenhuma alteração definitiva foi confirmada.',
+            : 'Estado da gravação não confirmado. Falha ao regularizar ou validar o arquivo no Google Drive.',
       });
     } finally {
       setBusyAction(null);
@@ -734,6 +888,11 @@ function BackupSyncViewContent() {
     setLinkedFile(linkedMeta);
     setRemoteMeta(match);
     setValidationResult(null);
+    setCompatibilityDiagnostic(null);
+    setComparativeAudit(null);
+    setRegularizationResult(null);
+    setOperationState(createInitialDriveOperationState());
+    syncEngine?.notifyLinkedFileChanged();
     setRenameCandidate(null);
     setRenameConfirmed(false);
     setConflictConfirmed(false);
@@ -804,6 +963,17 @@ function BackupSyncViewContent() {
       if (result.afterValidation) {
         setValidationResult(result.afterValidation);
       }
+      setOperationState({
+        writeStatus: 'rename_verified',
+        lastOperationType: 'file_rename',
+        lastOperationAt: result.completedAt,
+        fileId: result.fileIdAfter,
+        remoteFormatStatus: result.afterValidation
+          ? 'official_v1_verified'
+          : 'unknown',
+        summary:
+          'Renomeação de metadados concluída via PATCH e revalidada via GET.',
+      });
 
       setFeedback({
         type: 'success',
@@ -813,12 +983,20 @@ function BackupSyncViewContent() {
       if (err instanceof DriveApiError && err.code === 'AUTH_EXPIRED') {
         setAuthState(getAuthStateSnapshot());
       }
+      setOperationState({
+        writeStatus: 'unconfirmed',
+        lastOperationType: 'file_rename',
+        lastOperationAt: new Date().toISOString(),
+        fileId: renameCandidate.metadata.id,
+        remoteFormatStatus: 'unknown',
+        summary: 'Estado da gravação não confirmado',
+      });
       setFeedback({
         type: 'error',
         message:
           err instanceof Error
             ? err.message
-            : 'Falha ao renomear ou validar o arquivo no Google Drive.',
+            : 'Estado da gravação não confirmado. Falha ao renomear ou validar o arquivo no Google Drive.',
       });
     } finally {
       setBusyAction(null);
@@ -890,14 +1068,46 @@ function BackupSyncViewContent() {
   return (
     <div className="space-y-6">
       {/* Cabeçalho da tela */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="space-y-4">
         <div>
           <h1 className="ui-page-title">Backup e sincronização — Google Drive</h1>
-          <p className="ui-page-subtitle">
-            Etapa 1 (Homologação de leitura): conecta diretamente via Google Identity
-            Services, localiza o arquivo oficial existente pelo Google Picker e valida
-            sua estrutura e integridade SHA-256 sem gravar, criar ou sobrescrever dados.
+          <p className="ui-page-subtitle">{stageCopy.pageSubtitle}</p>
+          <p className="mt-1.5 text-xs text-[var(--text-muted)]">
+            <span className="font-semibold text-[var(--text-secondary)]">
+              Etapa atual:
+            </span>{' '}
+            {stageCopy.stageLabel} · {stageCopy.writeStatusLabel}
           </p>
+        </div>
+
+        <div
+          aria-label="Resumo das frentes da integração"
+          className="grid grid-cols-1 gap-3 text-xs md:grid-cols-3"
+        >
+          <div className="ui-surface-subtle p-3">
+            <div className="font-semibold text-[var(--text-primary)]">
+              Homologação de leitura
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {stageCopy.readingTrackStatus}
+            </div>
+          </div>
+          <div className="ui-surface-subtle p-3">
+            <div className="font-semibold text-[var(--text-primary)]">
+              Regularização estrutural
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {stageCopy.regularizationTrackStatus}
+            </div>
+          </div>
+          <div className="ui-surface-subtle p-3">
+            <div className="font-semibold text-[var(--text-primary)]">
+              Auditoria comparativa local × Drive
+            </div>
+            <div className="mt-0.5 text-[var(--text-secondary)]">
+              {stageCopy.auditTrackStatus}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1193,8 +1403,7 @@ function BackupSyncViewContent() {
               3. Leitura, validação estrutural e integridade SHA-256
             </h2>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-              Consulta somente leitura na API v3 do Google Drive. Nesta etapa nenhum
-              dado é gravado no Drive nem restaurado no navegador.
+              {stageCopy.card3Subtitle}
             </p>
           </div>
 
@@ -1214,6 +1423,316 @@ function BackupSyncViewContent() {
             <span>Ler e validar backup</span>
           </button>
         </div>
+
+        {/* Painel permanente de status da sincronização automática bidirecional (Etapa 2) */}
+        {autoSyncState && syncEngine && (
+          <div
+            aria-label="Status da sincronização automática com o Google Drive"
+            className="mt-4 space-y-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-4 text-xs"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                {autoSyncState.status === 'synced' ? (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-success)]" />
+                ) : autoSyncState.status === 'saving' ? (
+                  <RefreshCw className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[var(--status-info)]" />
+                ) : autoSyncState.status === 'offline' ? (
+                  <CloudOff className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warning)]" />
+                ) : autoSyncState.status === 'auth_expired' ||
+                  autoSyncState.status === 'conflict' ? (
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warning)]" />
+                ) : autoSyncState.status === 'error' ? (
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-error)]" />
+                ) : autoSyncState.status === 'pending' ? (
+                  <Clock className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-info)]" />
+                ) : (
+                  <Cloud className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[var(--text-primary)]">
+                    Sincronização automática:{' '}
+                    <span>{autoSyncState.statusLabel}</span>
+                  </div>
+                  <p className="leading-relaxed text-[var(--text-secondary)]">
+                    {autoSyncState.statusDescription}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {autoSyncState.status === 'auth_expired' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleConnectGoogle()}
+                    disabled={busyAction !== null}
+                    className="ui-btn-primary"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>Reconectar conta Google</span>
+                  </button>
+                )}
+
+                {autoSyncState.status === 'error' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void syncEngine.flushNow({ forceEvenIfDisabled: true })
+                    }
+                    disabled={autoSyncState.inFlight || !authState.connected}
+                    className="ui-btn-secondary"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Tentar novamente</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextEnabled = !autoSyncState.enabled;
+                    syncEngine.setEnabled(nextEnabled);
+                    setFeedback({
+                      type: 'info',
+                      message: nextEnabled
+                        ? 'Sincronização automática ativada para homologação nesta sessão (debounce de 2s com pré-leitura GET, PATCH e releitura SHA-256).'
+                        : 'Sincronização automática pausada. Seus dados locais permanecem intactos e nenhuma gravação automática será disparada.',
+                    });
+                  }}
+                  disabled={busyAction !== null || autoSyncState.inFlight}
+                  className={
+                    autoSyncState.enabled ? 'ui-btn-secondary' : 'ui-btn-primary'
+                  }
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>
+                    {autoSyncState.enabled
+                      ? 'Desativar sincronização automática'
+                      : 'Ativar sincronização automática'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <dl className="grid grid-cols-1 gap-2.5 border-t border-[var(--border-subtle)] pt-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div>
+                <dt className="text-[var(--text-muted)]">
+                  Última sincronização confirmada
+                </dt>
+                <dd className="mt-0.5 font-medium text-[var(--text-primary)] tabular-nums">
+                  {autoSyncState.lastSyncedAt
+                    ? formatDateTime(autoSyncState.lastSyncedAt)
+                    : 'Ainda não confirmada'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--text-muted)]">Última tentativa</dt>
+                <dd className="mt-0.5 font-medium text-[var(--text-primary)] tabular-nums">
+                  {autoSyncState.lastAttemptAt
+                    ? formatDateTime(autoSyncState.lastAttemptAt)
+                    : 'Nenhuma tentativa'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--text-muted)]">
+                  Registros locais (7 estruturas)
+                </dt>
+                <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                  {autoSyncState.localRecordsCount} registro(s)
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--text-muted)]">
+                  Registros remotos (Drive)
+                </dt>
+                <dd className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                  {autoSyncState.remoteRecordsCount !== null
+                    ? `${autoSyncState.remoteRecordsCount} registro(s)`
+                    : 'Aguardando leitura GET'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-[var(--text-muted)]">Arquivo vinculado</dt>
+                <dd className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                  {autoSyncState.linkedFileId
+                    ? `${autoSyncState.linkedFileName} (${autoSyncState.linkedFileId})`
+                    : 'Nenhum arquivo vinculado'}
+                </dd>
+              </div>
+            </dl>
+
+            {autoSyncState.lastError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-3 text-[var(--status-error)]"
+              >
+                <div className="font-semibold">
+                  Causa da última falha
+                  {autoSyncState.lastHttpStatus
+                    ? ` (HTTP ${autoSyncState.lastHttpStatus})`
+                    : autoSyncState.lastErrorCode
+                    ? ` (${autoSyncState.lastErrorCode})`
+                    : ''}
+                  :
+                </div>
+                <p className="mt-0.5 leading-relaxed text-[var(--text-primary)]">
+                  {autoSyncState.lastError}
+                </p>
+              </div>
+            )}
+
+            {autoSyncState.pendingRecovery && (
+              <div className="space-y-3 rounded-lg border border-[var(--status-info-border)] bg-[var(--status-info-bg)] p-3.5">
+                <div className="font-semibold text-[var(--status-info)]">
+                  Progresso encontrado no Google Drive — recuperação opcional
+                </div>
+                <p className="leading-relaxed text-[var(--text-secondary)]">
+                  Este navegador está sem histórico local (0 registros), mas o
+                  arquivo oficial{' '}
+                  <span className="font-mono">
+                    {autoSyncState.pendingRecovery.fileName}
+                  </span>{' '}
+                  possui{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {autoSyncState.pendingRecovery.remoteSummary.totalItemsCount}{' '}
+                    registro(s)
+                  </strong>{' '}
+                  validado(s) (revisão{' '}
+                  {autoSyncState.pendingRecovery.remoteRevision}). Nenhuma
+                  sobrescrita ou restauração automática foi executada.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      syncEngine.acceptPendingRemoteRecovery();
+                      setLocalAudit(inspectLocalProgressStorage());
+                      setFeedback({
+                        type: 'success',
+                        message:
+                          'Progresso remoto recuperado com sucesso sem disparar nova gravação no Google Drive.',
+                      });
+                    }}
+                    className="ui-btn-primary"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Recuperar progresso do Drive</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => syncEngine.dismissPendingRemoteRecovery()}
+                    className="ui-btn-secondary"
+                  >
+                    <span>Decidir depois</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {autoSyncState.pendingConflict && (
+              <div className="space-y-3 rounded-lg border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] p-3.5">
+                <div className="font-semibold text-[var(--status-warning)]">
+                  Conflito de versão detectado — sobrescrita interrompida
+                </div>
+                <p className="leading-relaxed text-[var(--text-secondary)]">
+                  {autoSyncState.pendingConflict.reason} Local:{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {autoSyncState.pendingConflict.localSummary.totalItemsCount}{' '}
+                    registro(s)
+                  </strong>{' '}
+                  · Drive (revisão {autoSyncState.pendingConflict.remoteRevision}
+                  ):{' '}
+                  <strong className="text-[var(--text-primary)]">
+                    {autoSyncState.pendingConflict.remoteSummary.totalItemsCount}{' '}
+                    registro(s)
+                  </strong>
+                  .
+                </p>
+                <p className="leading-relaxed text-[var(--text-primary)]">
+                  {autoSyncState.pendingConflict.reconciliation.explanation}
+                </p>
+
+                {autoSyncState.pendingConflict.reconciliation.conflicts.length >
+                  0 && (
+                  <ul className="space-y-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[11px]">
+                    {autoSyncState.pendingConflict.reconciliation.conflicts.map(
+                      (item) => (
+                        <li
+                          key={`${item.structure}:${item.itemKey}`}
+                          className="border-b border-[var(--border-subtle)] pb-1.5 last:border-b-0 last:pb-0"
+                        >
+                          <div className="font-mono font-semibold text-[var(--text-primary)]">
+                            {item.structure} → {item.itemKey}
+                          </div>
+                          <div className="text-[var(--text-secondary)]">
+                            {item.reason}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                            Local: {item.localPreview} | Drive:{' '}
+                            {item.remotePreview}
+                          </div>
+                        </li>
+                      )
+                    )}
+                  </ul>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {autoSyncState.pendingConflict.reconciliation.status ===
+                    'merged_safely' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void syncEngine
+                          .resolveConflictWithSafeMerge()
+                          .then(() => {
+                            setLocalAudit(inspectLocalProgressStorage());
+                            setFeedback({
+                              type: 'success',
+                              message:
+                                'Alterações locais e do Drive combinadas sem perdas, gravadas via PATCH e revalidadas via GET.',
+                            });
+                          })
+                      }
+                      disabled={autoSyncState.inFlight}
+                      className="ui-btn-primary"
+                    >
+                      <GitMerge className="h-3.5 w-3.5" />
+                      <span>Combinar sem perdas e sincronizar</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      syncEngine.resolveConflictKeepRemote();
+                      setLocalAudit(inspectLocalProgressStorage());
+                      setFeedback({
+                        type: 'info',
+                        message:
+                          'Cópia remota do Google Drive aplicada localmente sem executar gravação no Drive.',
+                      });
+                    }}
+                    disabled={autoSyncState.inFlight}
+                    className="ui-btn-secondary"
+                  >
+                    <span>Manter versão do Drive</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void syncEngine.resolveConflictKeepLocal().then(() => {
+                        setLocalAudit(inspectLocalProgressStorage());
+                      })
+                    }
+                    disabled={autoSyncState.inFlight}
+                    className="ui-btn-secondary"
+                  >
+                    <span>Enviar versão local ao Drive</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {!validationResult && !compatibilityDiagnostic ? (
           <div className="space-y-4 py-8 text-center text-sm text-[var(--text-muted)]">
@@ -1748,12 +2267,7 @@ function BackupSyncViewContent() {
               Auditoria comparativa — Dados locais (localStorage) × Google Drive
             </h2>
             <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-              Inspeciona somente leitura as 7 chaves oficiais de progresso deste
-              navegador (excluindo{' '}
-              <code className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 font-mono">
-                exam_intel_sidebar_collapsed_v1
-              </code>
-              ) e compara com o arquivo do Drive via GET.
+              {stageCopy.comparativeSubtitle}
             </p>
           </div>
 
@@ -1863,7 +2377,7 @@ function BackupSyncViewContent() {
             <div className="mt-0.5 text-[var(--text-muted)] tabular-nums">
               {comparativeAudit
                 ? `Tamanho: ${formatBytes(String(comparativeAudit.remoteFileSizeBytes))}`
-                : 'Zero PATCH/POST nesta etapa'}
+                : stageCopy.writeStatusLabel}
             </div>
           </div>
         </div>
@@ -1998,9 +2512,7 @@ function BackupSyncViewContent() {
               Recomendação segura: {comparativeAudit.safeRecommendation}
             </p>
             <p className="mt-2 text-[11px] text-[var(--text-muted)]">
-              Proteção ativa: nenhuma chave do localStorage foi modificada, nenhum
-              dado foi restaurado e nenhuma escrita (PATCH/POST) foi executada no
-              Google Drive.
+              {comparativeAudit.operationStatusNote}
             </p>
           </div>
         )}

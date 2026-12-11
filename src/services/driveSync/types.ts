@@ -245,6 +245,34 @@ export interface ComparativeStructureAuditRow {
   hasRemoteOnlyData: boolean;
 }
 
+export type DriveWriteOperationStatus =
+  | 'none_in_session'
+  | 'read_only_verified'
+  | 'regularization_verified'
+  | 'rename_verified'
+  | 'unconfirmed';
+
+export type DriveLastOperationType =
+  | 'idle'
+  | 'read_validation'
+  | 'comparative_audit'
+  | 'structural_regularization'
+  | 'file_rename';
+
+export type DriveRemoteFormatStatus =
+  | 'unknown'
+  | 'official_v1_verified'
+  | 'legacy_or_incompatible';
+
+export interface DriveOperationStateSnapshot {
+  writeStatus: DriveWriteOperationStatus;
+  lastOperationType: DriveLastOperationType;
+  lastOperationAt: string | null;
+  fileId: string | null;
+  remoteFormatStatus: DriveRemoteFormatStatus;
+  summary: string;
+}
+
 export interface LocalVsDriveAuditReport {
   auditedAt: string;
   fileId: string;
@@ -258,6 +286,9 @@ export interface LocalVsDriveAuditReport {
   hasLocalDataToPreserve: boolean;
   remoteIsEmpty: boolean;
   remoteIsIncomplete: boolean;
+  remoteEnvelopeOfficial: boolean;
+  writeStatus: DriveWriteOperationStatus;
+  operationStatusNote: string;
   conclusionTitle: string;
   conclusionDetail: string;
   safeRecommendation: string;
@@ -282,6 +313,110 @@ export interface AuthorizedBackupRegularizationResult {
   autoSyncEnabled: false;
   reportRows: Array<{ check: string; result: string }>;
   markdownReport: string;
+}
+
+export type DriveSyncStatus =
+  | 'disabled'
+  | 'synced'
+  | 'saving'
+  | 'pending'
+  | 'offline'
+  | 'auth_expired'
+  | 'conflict'
+  | 'error';
+
+export interface SyncKnownRemoteVersion {
+  fileId: string;
+  fileName: string;
+  revision: number;
+  dataSha256: string;
+  rawSha256: string;
+  modifiedTime: string | null;
+  totalRemoteRecords: number;
+  verifiedAt: string;
+}
+
+export interface BackupConflictDetail {
+  structure: BackupStructureKey;
+  itemKey: string;
+  reason: string;
+  localPreview: string;
+  remotePreview: string;
+}
+
+export type BackupReconciliationStatus =
+  | 'identical'
+  | 'local_ahead'
+  | 'remote_ahead'
+  | 'merged_safely'
+  | 'manual_required';
+
+export interface BackupReconciliationResult {
+  status: BackupReconciliationStatus;
+  mergedData: BackupDataPayload;
+  summary: BackupStructureSummary;
+  conflicts: BackupConflictDetail[];
+  addedFromRemoteCount: number;
+  addedFromLocalCount: number;
+  updatedByTimestampCount: number;
+  explanation: string;
+}
+
+export interface PendingRemoteRecovery {
+  fileId: string;
+  fileName: string;
+  remoteRevision: number;
+  remoteDataSha256: string;
+  remoteRawSha256: string;
+  remoteModifiedTime: string | null;
+  remoteData: BackupDataPayload;
+  remoteSummary: BackupStructureSummary;
+  localSummary: BackupStructureSummary;
+  detectedAt: string;
+}
+
+export interface PendingSyncConflict {
+  fileId: string;
+  fileName: string;
+  detectedAt: string;
+  reason: string;
+  localData: BackupDataPayload;
+  localDataSha256: string;
+  localSummary: BackupStructureSummary;
+  remoteData: BackupDataPayload;
+  remoteDataSha256: string;
+  remoteRawSha256: string;
+  remoteRevision: number;
+  remoteModifiedTime: string | null;
+  remoteSummary: BackupStructureSummary;
+  reconciliation: BackupReconciliationResult;
+  baseEnvelopeRoot: Record<string, unknown>;
+}
+
+export interface AutoSyncStateSnapshot {
+  enabled: boolean;
+  status: DriveSyncStatus;
+  statusLabel: string;
+  statusDescription: string;
+  hasPendingChanges: boolean;
+  inFlight: boolean;
+  queuedResyncAfterFlight: boolean;
+  lastSyncedAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  lastErrorCode: string | null;
+  lastHttpStatus: number | null;
+  localRecordsCount: number;
+  remoteRecordsCount: number | null;
+  localDataSha256: string | null;
+  knownRemote: SyncKnownRemoteVersion | null;
+  linkedFileId: string | null;
+  linkedFileName: string | null;
+  isOfficialAuthorizedFile: boolean;
+  installationId: string;
+  pendingRecovery: PendingRemoteRecovery | null;
+  pendingConflict: PendingSyncConflict | null;
+  debounceMs: number;
 }
 
 

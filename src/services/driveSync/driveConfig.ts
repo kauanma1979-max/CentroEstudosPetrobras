@@ -2,6 +2,7 @@ import type { DriveIntegrationConfig } from './types';
 
 export const OFFICIAL_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const OFFICIAL_BACKUP_FILENAME = 'CENTRAL_DE_PROVAS_BACKUP.json';
+export const OFFICIAL_BACKUP_FILE_ID = '1ZrCTqWiNpExsBuCtIPnqztZlwRDnKLlK';
 
 /**
  * Configuração pública direta da integração Google Drive da Central de Provas.

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -82,7 +82,20 @@ import { SimuladosView } from './components/simulados/SimuladosView';
 import { QuestionDrilldownDrawer } from './components/QuestionDrilldownDrawer';
 import { AddExamModal } from './components/AddExamModal';
 import { BackupSyncView } from './components/BackupSyncView';
-import { OFFICIAL_BACKUP_FILENAME } from './services/driveSync/driveConfig';
+import {
+  DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
+  DriveAutoSyncEngine,
+} from './services/driveSync/autoSyncEngine';
+import {
+  OFFICIAL_BACKUP_FILENAME,
+  OFFICIAL_BACKUP_FILE_ID,
+} from './services/driveSync/driveConfig';
+import { getActiveAccessToken } from './services/driveSync/googleAuth';
+import { readLinkedDriveFileMeta } from './services/driveSync/googlePicker';
+import type {
+  AutoSyncStateSnapshot,
+  BackupDataPayload,
+} from './services/driveSync/types';
 
 type NavTabId =
   | 'pareto'
@@ -259,6 +272,53 @@ export default function App() {
   );
   const [cesgranrio14StudyMap, setCesgranrio14StudyMap] =
     useState<QuestionStudyMap>(() => safeReadCesgranrio14StudyMap());
+
+  // Mantém referência atualizada exclusivamente das 7 estruturas oficiais (sem preferências de UI ou Blob URLs).
+  const localProgressDataRef = useRef<BackupDataPayload>({
+    customQuestions,
+    performanceMap,
+    studentAttempts,
+    reasoningOverrides,
+    studiesMap,
+    simuladoAttempts,
+    cesgranrio14StudyMap,
+  });
+  localProgressDataRef.current = {
+    customQuestions,
+    performanceMap,
+    studentAttempts,
+    reasoningOverrides,
+    studiesMap,
+    simuladoAttempts,
+    cesgranrio14StudyMap,
+  };
+
+  const applySyncedBackupData = useCallback((restored: BackupDataPayload) => {
+    setCustomQuestions(restored.customQuestions);
+    setPerformanceMap(restored.performanceMap);
+    setStudentAttempts(restored.studentAttempts);
+    setReasoningOverrides(restored.reasoningOverrides);
+    setStudiesMap(restored.studiesMap);
+    setSimuladoAttempts(restored.simuladoAttempts);
+    setCesgranrio14StudyMap(restored.cesgranrio14StudyMap);
+  }, []);
+
+  const driveSyncEngineRef = useRef<DriveAutoSyncEngine | null>(null);
+  if (!driveSyncEngineRef.current) {
+    driveSyncEngineRef.current = new DriveAutoSyncEngine({
+      debounceMs: DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
+      defaultEnabled: false,
+      authorizedFileId: OFFICIAL_BACKUP_FILE_ID,
+      getAccessToken: () => getActiveAccessToken(),
+      getLinkedFile: () => readLinkedDriveFileMeta(),
+      getLocalData: () => localProgressDataRef.current,
+      applyLocalData: applySyncedBackupData,
+    });
+  }
+  const [driveSyncState, setDriveSyncState] = useState<AutoSyncStateSnapshot>(() =>
+    driveSyncEngineRef.current!.getSnapshot()
+  );
+  const didMountDriveSyncObserverRef = useRef(false);
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -467,6 +527,49 @@ export default function App() {
   useEffect(() => {
     safeWriteCesgranrio14StudyMap(cesgranrio14StudyMap);
   }, [cesgranrio14StudyMap]);
+
+  // Ciclo de vida único do motor de sincronização (sem listeners ou timers duplicados).
+  useEffect(() => {
+    const engine = driveSyncEngineRef.current;
+    if (!engine) return;
+    const unsubscribe = engine.subscribe(setDriveSyncState);
+    engine.attachNetworkListeners();
+    void engine.primeLocalBaseline(localProgressDataRef.current).then(() => {
+      if (getActiveAccessToken() && readLinkedDriveFileMeta()?.fileId) {
+        void engine.checkRemoteOnConnect();
+      }
+    });
+    return () => {
+      unsubscribe();
+      engine.dispose();
+      driveSyncEngineRef.current = null;
+    };
+  }, []);
+
+  // Observa exclusivamente alterações reais nas 7 estruturas oficiais (exclui exam_intel_sidebar_collapsed_v1 e PDFs Blob).
+  useEffect(() => {
+    if (!didMountDriveSyncObserverRef.current) {
+      didMountDriveSyncObserverRef.current = true;
+      return;
+    }
+    void driveSyncEngineRef.current?.notifyLocalDataChanged({
+      customQuestions,
+      performanceMap,
+      studentAttempts,
+      reasoningOverrides,
+      studiesMap,
+      simuladoAttempts,
+      cesgranrio14StudyMap,
+    });
+  }, [
+    customQuestions,
+    performanceMap,
+    studentAttempts,
+    reasoningOverrides,
+    studiesMap,
+    simuladoAttempts,
+    cesgranrio14StudyMap,
+  ]);
 
   const allQuestions = useMemo(
     () => [...baseQuestions, ...customQuestions],
@@ -1174,7 +1277,12 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'backup-sync' && <BackupSyncView />}
+              {activeTab === 'backup-sync' && (
+                <BackupSyncView
+                  syncEngine={driveSyncEngineRef.current}
+                  autoSyncState={driveSyncState}
+                />
+              )}
             </div>
           )}
         </main>
