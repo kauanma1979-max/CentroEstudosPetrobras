@@ -7,7 +7,7 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test src/utils/examIntelligence.test.ts src/utils/simuladoEngine.test.ts src/utils/cesgranrio14Analysis.test.ts src/services/driveSync/driveSync.test.ts src/services/driveSync/autoSync.test.ts",
+    "test": "tsx --test src/utils/examIntelligence.test.ts src/utils/simuladoEngine.test.ts src/utils/cesgranrio14Analysis.test.ts src/services/driveSync/driveSync.test.ts src/services/driveSync/autoSync.test.ts src/services/driveSync/connectionFlow.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

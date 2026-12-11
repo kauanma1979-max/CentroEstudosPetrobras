@@ -463,5 +463,79 @@ export interface AutoSyncStateSnapshot {
   debounceMs: number;
 }
 
+export type DriveFlowState =
+  | 'DISCONNECTED'
+  | 'AUTHENTICATING'
+  | 'AUTHENTICATED'
+  | 'CHECKING_SAVED_FILE'
+  | 'PICKER_REQUIRED'
+  | 'PICKER_OPEN'
+  | 'READING_REMOTE_BACKUP'
+  | 'VALIDATING_BACKUP'
+  | 'COMPARING_LOCAL_REMOTE'
+  | 'RECOVERY_REQUIRED'
+  | 'CONFLICT_REQUIRES_ACTION'
+  | 'SYNCHRONIZED'
+  | 'AUTH_REQUIRED'
+  | 'ERROR';
 
+export type DriveFlowStepId =
+  | 'connect_google'
+  | 'check_linked_file'
+  | 'locate_backup'
+  | 'read_remote_backup'
+  | 'validate_integrity'
+  | 'compare_local_remote'
+  | 'sync_ready';
 
+export type DriveFlowStepStatus =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'attention'
+  | 'error';
+
+export interface DriveFlowStepProgress {
+  id: DriveFlowStepId;
+  order: number;
+  label: string;
+  status: DriveFlowStepStatus;
+  detail?: string;
+}
+
+export interface DriveFlowErrorInfo {
+  code: string;
+  stage: string;
+  message: string;
+  guidance: string;
+  httpStatus?: number | null;
+  technicalMessage?: string;
+  canRetry: boolean;
+  requiresReauth: boolean;
+  requiresPicker: boolean;
+}
+
+export interface DriveFlowSnapshot {
+  state: DriveFlowState;
+  stateLabel: string;
+  headline: string;
+  detail: string;
+  busy: boolean;
+  runId: number;
+  autoPickerAttemptedForSession: boolean;
+  pickerCancelled: boolean;
+  authSnapshot: GoogleAuthStateSnapshot;
+  linkedFile: DriveSelectedFileMetadata | null;
+  remoteMetadata: DriveRemoteFileMetadata | null;
+  validationResult: BackupValidationResult | null;
+  compatibilityDiagnostic: BackupCompatibilityDiagnostic | null;
+  comparativeAudit: LocalVsDriveAuditReport | null;
+  lastSuccessfulReadAt: string | null;
+  remoteRevision: number | null;
+  remoteUpdatedAt: string | null;
+  localRecordsCount: number | null;
+  remoteRecordsCount: number | null;
+  localOnlyPendingUpload: boolean;
+  steps: DriveFlowStepProgress[];
+  error: DriveFlowErrorInfo | null;
+}

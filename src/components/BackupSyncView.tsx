@@ -63,6 +63,10 @@ import {
   validateAndSummarizeBackup,
 } from '../services/driveSync/backupService';
 import type { DriveAutoSyncEngine } from '../services/driveSync/autoSyncEngine';
+import {
+  describeDriveFlowStepStatus,
+  type DriveConnectionFlowController,
+} from '../services/driveSync/connectionFlowController';
 import type {
   AutoSyncStateSnapshot,
   AuthorizedBackupRegularizationResult,
@@ -70,6 +74,7 @@ import type {
   BackupValidationResult,
   DriveBackupRenameCandidate,
   DriveBackupRenameResult,
+  DriveFlowSnapshot,
   DriveOperationStateSnapshot,
   DriveRemoteFileMetadata,
   DriveSelectedFileMetadata,
@@ -184,17 +189,23 @@ class BackupSyncErrorBoundary extends Component<
 export interface BackupSyncViewProps {
   syncEngine?: DriveAutoSyncEngine | null;
   autoSyncState?: AutoSyncStateSnapshot | null;
+  flowController?: DriveConnectionFlowController | null;
+  flowState?: DriveFlowSnapshot | null;
 }
 
 export function BackupSyncView({
   syncEngine = null,
   autoSyncState = null,
+  flowController = null,
+  flowState = null,
 }: BackupSyncViewProps) {
   return (
     <BackupSyncErrorBoundary>
       <BackupSyncViewContent
         syncEngine={syncEngine}
         autoSyncState={autoSyncState}
+        flowController={flowController}
+        flowState={flowState}
       />
     </BackupSyncErrorBoundary>
   );
@@ -203,9 +214,13 @@ export function BackupSyncView({
 function BackupSyncViewContent({
   syncEngine,
   autoSyncState,
+  flowController,
+  flowState,
 }: {
   syncEngine: DriveAutoSyncEngine | null;
   autoSyncState: AutoSyncStateSnapshot | null;
+  flowController: DriveConnectionFlowController | null;
+  flowState: DriveFlowSnapshot | null;
 }) {
   const [authState, setAuthState] = useState<GoogleAuthStateSnapshot>(() =>
     getAuthStateSnapshot()
@@ -391,6 +406,70 @@ function BackupSyncViewContent({
     };
   }, []);
 
+  const flowBusy = Boolean(flowState?.busy);
+  const isAnyBusy = busyAction !== null || flowBusy;
+
+  // Mantém os cards detalhados sincronizados com o controlador central de fluxo sem novas chamadas GET.
+  useEffect(() => {
+    if (!flowState) return;
+    setAuthState(flowState.authSnapshot);
+    setLinkedFile(flowState.linkedFile);
+    setRemoteMeta(flowState.remoteMetadata);
+    setValidationResult(flowState.validationResult);
+    setCompatibilityDiagnostic(flowState.compatibilityDiagnostic);
+    setComparativeAudit(flowState.comparativeAudit);
+    if (flowState.lastSuccessfulReadAt || flowState.compatibilityDiagnostic) {
+      setLocalAudit(inspectLocalProgressStorage());
+    }
+
+    if (
+      flowState.error &&
+      (flowState.error.requiresPicker || flowState.error.code.startsWith('PICKER_') || flowState.error.code === 'IFRAME_BLOCKED')
+    ) {
+      setPickerDiagnostic({
+        stage: flowState.error.stage,
+        code: flowState.error.code,
+        technicalMessage: flowState.error.technicalMessage ?? flowState.error.message,
+        guidance: flowState.error.guidance,
+      });
+    } else if (flowState.state !== 'ERROR' && flowState.state !== 'PICKER_REQUIRED') {
+      setPickerDiagnostic(null);
+    }
+
+    if (flowState.validationResult && flowState.remoteMetadata) {
+      const remoteId = flowState.remoteMetadata.id;
+      const readAt = flowState.lastSuccessfulReadAt ?? new Date().toISOString();
+      setOperationState((prev) => {
+        const preserveVerifiedWrite =
+          prev.fileId === remoteId &&
+          (prev.writeStatus === 'regularization_verified' ||
+            prev.writeStatus === 'rename_verified');
+        return {
+          writeStatus: preserveVerifiedWrite ? prev.writeStatus : 'read_only_verified',
+          lastOperationType: 'read_validation',
+          lastOperationAt: preserveVerifiedWrite ? prev.lastOperationAt ?? readAt : readAt,
+          fileId: remoteId,
+          remoteFormatStatus: 'official_v1_verified',
+          summary:
+            preserveVerifiedWrite && prev.writeStatus === 'regularization_verified'
+              ? 'Regularização estrutural confirmada e revalidada via GET.'
+              : preserveVerifiedWrite && prev.writeStatus === 'rename_verified'
+              ? 'Renomeação de metadados confirmada e envelope v1 validado via GET.'
+              : 'Leitura e validação via GET confirmaram o envelope oficial v1.',
+        };
+      });
+    } else if (flowState.compatibilityDiagnostic && flowState.remoteMetadata) {
+      setOperationState({
+        writeStatus: 'read_only_verified',
+        lastOperationType: 'read_validation',
+        lastOperationAt: flowState.compatibilityDiagnostic.inspectedAt,
+        fileId: flowState.remoteMetadata.id,
+        remoteFormatStatus: 'legacy_or_incompatible',
+        summary: flowState.compatibilityDiagnostic.errorMessage,
+      });
+    }
+  }, [flowState]);
+
   // Atualiza contagem regressiva e detecta expiração do token em memória.
   useEffect(() => {
     if (!authState.connected) return;
@@ -398,16 +477,52 @@ function BackupSyncViewContent({
       const next = getAuthStateSnapshot();
       setAuthState(next);
       if (!next.connected) {
-        syncEngine?.notifyAuthDisconnected();
+        if (flowController) {
+          flowController.handleAuthExpired();
+        } else {
+          syncEngine?.notifyAuthDisconnected();
+        }
       }
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [authState.connected, syncEngine]);
+  }, [authState.connected, flowController, syncEngine]);
+
+  const applyFlowFeedback = (snapshot: DriveFlowSnapshot) => {
+    if (snapshot.state === 'SYNCHRONIZED') {
+      setFeedback({ type: 'success', message: snapshot.headline });
+    } else if (snapshot.state === 'RECOVERY_REQUIRED') {
+      setFeedback({ type: 'info', message: `${snapshot.headline} ${snapshot.detail}` });
+    } else if (snapshot.state === 'PICKER_REQUIRED') {
+      setFeedback({
+        type: 'info',
+        message: snapshot.pickerCancelled
+          ? 'Nenhum backup foi selecionado. Sua conta Google permanece conectada enquanto o token for válido.'
+          : snapshot.detail,
+      });
+    } else if (snapshot.state === 'CONFLICT_REQUIRES_ACTION') {
+      setFeedback({ type: 'info', message: `${snapshot.headline} ${snapshot.detail}` });
+    } else if (snapshot.state === 'AUTH_REQUIRED') {
+      setFeedback({ type: 'error', message: `${snapshot.headline} ${snapshot.detail}` });
+    } else if (snapshot.state === 'ERROR') {
+      setFeedback({
+        type: 'error',
+        message: snapshot.error?.message || snapshot.headline,
+      });
+    } else if (snapshot.state === 'DISCONNECTED' && snapshot.error?.code === 'OAUTH_CANCELLED') {
+      setFeedback({ type: 'info', message: snapshot.error.message });
+    }
+  };
 
   const handleConnectGoogle = async () => {
-    setBusyAction('auth');
     setFeedback(null);
     setPickerDiagnostic(null);
+    if (flowController) {
+      const result = await flowController.connectAndRun();
+      applyFlowFeedback(result);
+      return;
+    }
+
+    setBusyAction('auth');
     try {
       await requestGoogleDriveAuthorization({ prompt: 'select_account' });
       const snapshot = getAuthStateSnapshot();
@@ -435,6 +550,17 @@ function BackupSyncViewContent({
   };
 
   const handleDisconnectGoogle = async () => {
+    if (flowController) {
+      await flowController.disconnect(true);
+      setPickerDiagnostic(null);
+      setFeedback({
+        type: 'info',
+        message:
+          'Sessão Google desconectada da memória. Seus dados locais permanecem intactos.',
+      });
+      return;
+    }
+
     setBusyAction('auth');
     try {
       await disconnectGoogleDrive(true);
@@ -452,6 +578,14 @@ function BackupSyncViewContent({
   };
 
   const handleSelectBackupFile = async () => {
+    if (flowController) {
+      setFeedback(null);
+      setPickerDiagnostic(null);
+      const result = await flowController.openPickerAndRun();
+      applyFlowFeedback(result);
+      return;
+    }
+
     const token = getActiveAccessToken();
     if (!token) {
       setAuthState(getAuthStateSnapshot());
@@ -530,6 +664,18 @@ function BackupSyncViewContent({
   };
 
   const handleClearLinkedFile = () => {
+    if (flowController) {
+      flowController.clearLink();
+      setRegularizationResult(null);
+      setOperationState(createInitialDriveOperationState());
+      setFeedback({
+        type: 'info',
+        message:
+          'Vínculo local do File ID removido. O arquivo no Google Drive não foi alterado.',
+      });
+      return;
+    }
+
     clearLinkedDriveFileMeta();
     setLinkedFile(null);
     setRemoteMeta(null);
@@ -547,6 +693,15 @@ function BackupSyncViewContent({
   };
 
   const handleReadAndValidate = async () => {
+    if (flowController) {
+      setFeedback(null);
+      const result = await flowController.readAndValidateLinkedFile({
+        allowAutoPicker: false,
+      });
+      applyFlowFeedback(result);
+      return;
+    }
+
     const token = getActiveAccessToken();
     if (!token) {
       setAuthState(getAuthStateSnapshot());
@@ -749,19 +904,18 @@ function BackupSyncViewContent({
       setRemoteMeta(result.afterMetadata);
       setValidationResult(result.afterValidation);
       setCompatibilityDiagnostic(null);
-      setComparativeAudit(
-        auditLocalVsDriveBackup({
-          fileId: result.afterMetadata.id,
-          fileName: result.afterMetadata.name,
-          remoteModifiedTime: result.afterMetadata.modifiedTime,
-          remoteRawText: result.afterRawText,
-          remoteParsedJson: JSON.parse(result.afterRawText),
-          operationContext: {
-            writeStatus: 'regularization_verified',
-            completedAt: result.completedAt,
-          },
-        })
-      );
+      const regAudit = auditLocalVsDriveBackup({
+        fileId: result.afterMetadata.id,
+        fileName: result.afterMetadata.name,
+        remoteModifiedTime: result.afterMetadata.modifiedTime,
+        remoteRawText: result.afterRawText,
+        remoteParsedJson: JSON.parse(result.afterRawText),
+        operationContext: {
+          writeStatus: 'regularization_verified',
+          completedAt: result.completedAt,
+        },
+      });
+      setComparativeAudit(regAudit);
       setOperationState({
         writeStatus: 'regularization_verified',
         lastOperationType: 'structural_regularization',
@@ -780,6 +934,16 @@ function BackupSyncViewContent({
         rawSha256: result.afterRawSha256,
         modifiedTime: result.afterMetadata.modifiedTime ?? null,
         verifiedAt: result.completedAt,
+      });
+      flowController?.recordExternalVerifiedWrite({
+        fileId: result.afterMetadata.id,
+        writeStatus: 'regularization_verified',
+        completedAt: result.completedAt,
+        remoteMetadata: result.afterMetadata,
+        validationResult: result.afterValidation,
+        comparativeAudit: regAudit,
+        rawText: result.afterRawText,
+        parsedJson: JSON.parse(result.afterRawText),
       });
       setFeedback({
         type: 'success',
@@ -888,19 +1052,23 @@ function BackupSyncViewContent({
       mimeType: match.mimeType,
       linkedAt: new Date().toISOString(),
     };
+    setRenameCandidate(null);
+    setRenameConfirmed(false);
+    setConflictConfirmed(false);
+    setRegularizationResult(null);
+    setOperationState(createInitialDriveOperationState());
+    if (flowController) {
+      void flowController.linkFileAndRead(linkedMeta).then(applyFlowFeedback);
+      return;
+    }
     saveLinkedDriveFileMeta(linkedMeta);
     setLinkedFile(linkedMeta);
     setRemoteMeta(match);
     setValidationResult(null);
     setCompatibilityDiagnostic(null);
     setComparativeAudit(null);
-    setRegularizationResult(null);
-    setOperationState(createInitialDriveOperationState());
     syncEngine?.notifyLinkedFileChanged();
     void syncEngine?.checkRemoteOnConnect();
-    setRenameCandidate(null);
-    setRenameConfirmed(false);
-    setConflictConfirmed(false);
     setFeedback({
       type: 'success',
       message: `Vínculo local atualizado para o arquivo oficial já existente "${match.name}" (File ID ${match.id}). Nenhuma alteração foi feita no Drive.`,
@@ -978,6 +1146,14 @@ function BackupSyncViewContent({
           : 'unknown',
         summary:
           'Renomeação de metadados concluída via PATCH e revalidada via GET.',
+      });
+      flowController?.recordExternalVerifiedWrite({
+        fileId: result.fileIdAfter,
+        writeStatus: 'rename_verified',
+        completedAt: result.completedAt,
+        linkedFile: updatedLink,
+        remoteMetadata: result.afterMetadata,
+        validationResult: result.afterValidation,
       });
 
       setFeedback({
@@ -1115,6 +1291,287 @@ function BackupSyncViewContent({
           </div>
         </div>
       </div>
+
+      {/* Painel de progresso do fluxo automático de conexão, seleção e validação */}
+      {flowState && flowController && (
+        <section
+          aria-label="Fluxo automático de conexão e validação do backup"
+          className="ui-card space-y-4 p-5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="ui-section-title">
+                  Fluxo automático Google Drive
+                </h2>
+                <span
+                  className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                    flowState.state === 'SYNCHRONIZED'
+                      ? 'border-[var(--status-success-border)] bg-[var(--status-success-bg)] text-[var(--status-success)]'
+                      : flowState.state === 'ERROR'
+                      ? 'border-[var(--status-error-border)] bg-[var(--status-error-bg)] text-[var(--status-error)]'
+                      : flowState.state === 'PICKER_REQUIRED' ||
+                        flowState.state === 'RECOVERY_REQUIRED' ||
+                        flowState.state === 'CONFLICT_REQUIRES_ACTION' ||
+                        flowState.state === 'AUTH_REQUIRED'
+                      ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning)]'
+                      : flowState.busy
+                      ? 'border-[var(--status-info-border)] bg-[var(--status-info-bg)] text-[var(--status-info)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {flowState.stateLabel}
+                </span>
+              </div>
+              <p className="text-sm font-medium text-[var(--text-primary)]">
+                {flowState.headline}
+              </p>
+              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                {flowState.detail}
+              </p>
+              {(flowState.lastSuccessfulReadAt || flowState.remoteRevision !== null) && (
+                <p className="pt-1 font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                  {flowState.lastSuccessfulReadAt
+                    ? `Última leitura GET: ${formatDateTime(flowState.lastSuccessfulReadAt)}`
+                    : ''}
+                  {flowState.remoteRevision !== null
+                    ? ` · Revisão: ${flowState.remoteRevision}`
+                    : ''}
+                  {flowState.remoteUpdatedAt
+                    ? ` · Atualizado em: ${formatDateTime(flowState.remoteUpdatedAt)}`
+                    : ''}
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {flowState.state === 'DISCONNECTED' && (
+                <button
+                  type="button"
+                  onClick={() => void handleConnectGoogle()}
+                  disabled={!oauthConfigured || isAnyBusy}
+                  className="ui-btn-primary"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>Conectar Google</span>
+                </button>
+              )}
+
+              {flowState.state === 'AUTH_REQUIRED' && (
+                <button
+                  type="button"
+                  onClick={() => void handleConnectGoogle()}
+                  disabled={!oauthConfigured || isAnyBusy}
+                  className="ui-btn-primary"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>Renovar autorização</span>
+                </button>
+              )}
+
+              {flowState.state === 'PICKER_REQUIRED' && (
+                <button
+                  type="button"
+                  onClick={() => void handleSelectBackupFile()}
+                  disabled={!authState.connected || !pickerConfigured || isAnyBusy}
+                  className="ui-btn-primary"
+                >
+                  <FolderSearch className="h-4 w-4" />
+                  <span>Selecionar backup</span>
+                </button>
+              )}
+
+              {flowState.state === 'RECOVERY_REQUIRED' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void flowController.runSafeRecovery().then((recovered) => {
+                      setLocalAudit(inspectLocalProgressStorage());
+                      if (recovered) {
+                        setFeedback({
+                          type: 'success',
+                          message: `Recuperação concluída: ${recovered.totalLocalRecordsAfter} registro(s) restaurados e validados com SHA-256 (0 PATCH / 0 POST).`,
+                        });
+                      } else {
+                        applyFlowFeedback(flowController.getSnapshot());
+                      }
+                    });
+                  }}
+                  disabled={
+                    isAnyBusy ||
+                    Boolean(autoSyncState?.recoveryInProgress) ||
+                    !authState.connected
+                  }
+                  className="ui-btn-primary"
+                >
+                  {autoSyncState?.recoveryInProgress ? (
+                    <RefreshCw className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4" />
+                  )}
+                  <span>Recuperar progresso do Google Drive neste navegador</span>
+                </button>
+              )}
+
+              {flowState.state === 'CONFLICT_REQUIRES_ACTION' &&
+                flowState.localOnlyPendingUpload &&
+                syncEngine && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void syncEngine.flushNow({ forceEvenIfDisabled: true })
+                    }
+                    disabled={isAnyBusy || Boolean(autoSyncState?.inFlight)}
+                    className="ui-btn-primary"
+                  >
+                    <Cloud className="h-4 w-4" />
+                    <span>Enviar dados locais ao Drive</span>
+                  </button>
+                )}
+
+              {(flowState.state === 'SYNCHRONIZED' ||
+                flowState.state === 'CONFLICT_REQUIRES_ACTION') && (
+                <button
+                  type="button"
+                  onClick={() => void handleReadAndValidate()}
+                  disabled={!authState.connected || !linkedFile?.fileId || isAnyBusy}
+                  className="ui-btn-secondary"
+                >
+                  <RefreshCw className={`h-4 w-4 ${flowBusy ? 'animate-spin' : ''}`} />
+                  <span>Reverificar agora</span>
+                </button>
+              )}
+
+              {flowState.state === 'SYNCHRONIZED' &&
+                autoSyncState &&
+                !autoSyncState.enabled &&
+                syncEngine && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      syncEngine.setEnabled(true);
+                      setFeedback({
+                        type: 'info',
+                        message:
+                          'Sincronização automática ativada (debounce de 2s com pré-leitura GET, PATCH e releitura SHA-256).',
+                      });
+                    }}
+                    disabled={isAnyBusy || autoSyncState.inFlight}
+                    className="ui-btn-primary"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>Ativar sincronização automática</span>
+                  </button>
+                )}
+
+              {flowState.state === 'ERROR' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeedback(null);
+                    void flowController.retry().then(applyFlowFeedback);
+                  }}
+                  disabled={isAnyBusy}
+                  className="ui-btn-primary"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  <span>
+                    {flowState.error?.requiresReauth
+                      ? 'Renovar autorização'
+                      : flowState.error?.requiresPicker
+                      ? 'Selecionar backup'
+                      : 'Tentar novamente'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <ol
+            aria-label="Etapas do fluxo automático"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
+          >
+            {flowState.steps.map((step) => {
+              const statusLabel = describeDriveFlowStepStatus(step.status);
+              const boxClass =
+                step.status === 'done'
+                  ? 'border-[var(--status-success-border)] bg-[var(--status-success-bg)]/50'
+                  : step.status === 'running'
+                  ? 'border-[var(--status-info-border)] bg-[var(--status-info-bg)]/70'
+                  : step.status === 'attention'
+                  ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)]/60'
+                  : step.status === 'error'
+                  ? 'border-[var(--status-error-border)] bg-[var(--status-error-bg)]/70'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]';
+              const tagClass =
+                step.status === 'done'
+                  ? 'border-[var(--status-success-border)] bg-white text-[var(--status-success)]'
+                  : step.status === 'running'
+                  ? 'border-[var(--status-info-border)] bg-white text-[var(--status-info)]'
+                  : step.status === 'attention'
+                  ? 'border-[var(--status-warning-border)] bg-white text-[var(--status-warning)]'
+                  : step.status === 'error'
+                  ? 'border-[var(--status-error-border)] bg-white text-[var(--status-error)]'
+                  : 'border-[var(--border-subtle)] bg-white/80 text-[var(--text-muted)]';
+
+              return (
+                <li
+                  key={step.id}
+                  className={`flex flex-col justify-between gap-2 rounded-lg border p-3 text-xs ${boxClass}`}
+                >
+                  <div className="flex items-start gap-2">
+                    {step.status === 'done' ? (
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-success)]" />
+                    ) : step.status === 'running' ? (
+                      <RefreshCw className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[var(--status-info)]" />
+                    ) : step.status === 'attention' ? (
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warning)]" />
+                    ) : step.status === 'error' ? (
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-error)]" />
+                    ) : (
+                      <Clock className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                    )}
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold text-[var(--text-primary)]">
+                        {step.order}. {step.label}
+                      </div>
+                      {step.detail && (
+                        <p className="leading-snug text-[var(--text-secondary)]">
+                          {step.detail}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${tagClass}`}>
+                      {statusLabel}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+
+          {flowState.state === 'ERROR' && flowState.error && (
+            <div
+              role="alert"
+              className="rounded-lg border border-[var(--status-error-border)] bg-[var(--status-error-bg)] p-3 text-xs text-[var(--status-error)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <span>
+                  {flowState.error.stage}
+                  {flowState.error.httpStatus ? ` · HTTP ${flowState.error.httpStatus}` : ''}
+                </span>
+                <span className="rounded border border-[var(--status-error-border)] bg-white px-1.5 py-0.5 font-mono text-[10px]">
+                  {flowState.error.code}
+                </span>
+              </div>
+              <p className="mt-1 text-[var(--text-primary)]">{flowState.error.message}</p>
+              <p className="mt-0.5 text-[var(--text-secondary)]">{flowState.error.guidance}</p>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Aviso de credenciais pendentes quando driveConfig.ts ainda está vazio */}
       {missingConfigFields.length > 0 && (
@@ -1281,10 +1738,10 @@ function BackupSyncViewContent({
             <button
               type="button"
               onClick={() => void handleConnectGoogle()}
-              disabled={!oauthConfigured || busyAction !== null}
+              disabled={!oauthConfigured || isAnyBusy}
               className="ui-btn-primary"
             >
-              {busyAction === 'auth' ? (
+              {busyAction === 'auth' || flowState?.state === 'AUTHENTICATING' ? (
                 <RefreshCw className="h-4 w-4 animate-spin" />
               ) : (
                 <KeyRound className="h-4 w-4" />
@@ -1298,7 +1755,7 @@ function BackupSyncViewContent({
               <button
                 type="button"
                 onClick={() => void handleDisconnectGoogle()}
-                disabled={busyAction !== null}
+                disabled={isAnyBusy}
                 className="ui-btn-secondary"
               >
                 <LogOut className="h-4 w-4" />
@@ -1373,11 +1830,11 @@ function BackupSyncViewContent({
               type="button"
               onClick={() => void handleSelectBackupFile()}
               disabled={
-                !authState.connected || !pickerConfigured || busyAction !== null
+                !authState.connected || !pickerConfigured || isAnyBusy
               }
               className="ui-btn-primary"
             >
-              {busyAction === 'picker' ? (
+              {busyAction === 'picker' || flowState?.state === 'PICKER_OPEN' ? (
                 <RefreshCw className="h-4 w-4 animate-spin" />
               ) : (
                 <FolderSearch className="h-4 w-4" />
@@ -1389,7 +1846,7 @@ function BackupSyncViewContent({
               <button
                 type="button"
                 onClick={handleClearLinkedFile}
-                disabled={busyAction !== null}
+                disabled={isAnyBusy}
                 className="ui-btn-secondary"
               >
                 <Unlink className="h-4 w-4" />
@@ -1416,11 +1873,15 @@ function BackupSyncViewContent({
             type="button"
             onClick={() => void handleReadAndValidate()}
             disabled={
-              !authState.connected || !linkedFile?.fileId || busyAction !== null
+              !authState.connected || !linkedFile?.fileId || isAnyBusy
             }
             className="ui-btn-primary"
           >
-            {busyAction === 'read' ? (
+            {busyAction === 'read' ||
+            flowState?.state === 'CHECKING_SAVED_FILE' ||
+            flowState?.state === 'READING_REMOTE_BACKUP' ||
+            flowState?.state === 'VALIDATING_BACKUP' ||
+            flowState?.state === 'COMPARING_LOCAL_REMOTE' ? (
               <RefreshCw className="h-4 w-4 animate-spin" />
             ) : (
               <FileCheck2 className="h-4 w-4" />
@@ -1685,8 +2146,10 @@ function BackupSyncViewContent({
                         !authState.connected
                       }
                       onClick={() => {
-                        void syncEngine
-                          .executeSafeRemoteRecovery()
+                        void (flowController
+                          ? flowController.runSafeRecovery()
+                          : syncEngine.executeSafeRemoteRecovery()
+                        )
                           .then((recovered) => {
                             setLocalAudit(inspectLocalProgressStorage());
                             if (recovered) {

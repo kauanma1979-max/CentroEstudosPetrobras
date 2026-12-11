@@ -82,19 +82,13 @@ import { SimuladosView } from './components/simulados/SimuladosView';
 import { QuestionDrilldownDrawer } from './components/QuestionDrilldownDrawer';
 import { AddExamModal } from './components/AddExamModal';
 import { BackupSyncView } from './components/BackupSyncView';
-import {
-  DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
-  DriveAutoSyncEngine,
-} from './services/driveSync/autoSyncEngine';
-import {
-  OFFICIAL_BACKUP_FILENAME,
-  OFFICIAL_BACKUP_FILE_ID,
-} from './services/driveSync/driveConfig';
-import { getActiveAccessToken } from './services/driveSync/googleAuth';
-import { readLinkedDriveFileMeta } from './services/driveSync/googlePicker';
+import { DEFAULT_AUTO_SYNC_DEBOUNCE_MS } from './services/driveSync/autoSyncEngine';
+import { getOrCreateDriveSyncRuntime } from './services/driveSync/connectionFlowController';
+import { OFFICIAL_BACKUP_FILENAME } from './services/driveSync/driveConfig';
 import type {
   AutoSyncStateSnapshot,
   BackupDataPayload,
+  DriveFlowSnapshot,
 } from './services/driveSync/types';
 
 type NavTabId =
@@ -303,20 +297,22 @@ export default function App() {
     setCesgranrio14StudyMap(restored.cesgranrio14StudyMap);
   }, []);
 
-  const driveSyncEngineRef = useRef<DriveAutoSyncEngine | null>(null);
-  if (!driveSyncEngineRef.current) {
-    driveSyncEngineRef.current = new DriveAutoSyncEngine({
-      debounceMs: DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
-      defaultEnabled: false,
-      authorizedFileId: OFFICIAL_BACKUP_FILE_ID,
-      getAccessToken: () => getActiveAccessToken(),
-      getLinkedFile: () => readLinkedDriveFileMeta(),
-      getLocalData: () => localProgressDataRef.current,
-      applyLocalData: applySyncedBackupData,
-    });
-  }
+  const driveRuntime = getOrCreateDriveSyncRuntime({
+    debounceMs: DEFAULT_AUTO_SYNC_DEBOUNCE_MS,
+    defaultEnabled: false,
+    getLocalData: () => localProgressDataRef.current,
+    applyLocalData: applySyncedBackupData,
+  });
+  const driveSyncEngineRef = useRef(driveRuntime.engine);
+  driveSyncEngineRef.current = driveRuntime.engine;
+  const driveFlowControllerRef = useRef(driveRuntime.controller);
+  driveFlowControllerRef.current = driveRuntime.controller;
+
   const [driveSyncState, setDriveSyncState] = useState<AutoSyncStateSnapshot>(() =>
-    driveSyncEngineRef.current!.getSnapshot()
+    driveRuntime.engine.getSnapshot()
+  );
+  const [driveFlowState, setDriveFlowState] = useState<DriveFlowSnapshot>(() =>
+    driveRuntime.controller.getSnapshot()
   );
   const didMountDriveSyncObserverRef = useRef(false);
 
@@ -528,21 +524,19 @@ export default function App() {
     safeWriteCesgranrio14StudyMap(cesgranrio14StudyMap);
   }, [cesgranrio14StudyMap]);
 
-  // Ciclo de vida único do motor de sincronização (sem listeners ou timers duplicados).
+  // Ciclo de vida único e idempotente (compatível com React StrictMode, sem instâncias ou listeners duplicados).
   useEffect(() => {
     const engine = driveSyncEngineRef.current;
-    if (!engine) return;
-    const unsubscribe = engine.subscribe(setDriveSyncState);
+    const controller = driveFlowControllerRef.current;
+    const unsubscribeSync = engine.subscribe(setDriveSyncState);
+    const unsubscribeFlow = controller.subscribe(setDriveFlowState);
     engine.attachNetworkListeners();
     void engine.primeLocalBaseline(localProgressDataRef.current).then(() => {
-      if (getActiveAccessToken() && readLinkedDriveFileMeta()?.fileId) {
-        void engine.checkRemoteOnConnect();
-      }
+      void controller.initializeOnAppOpen();
     });
     return () => {
-      unsubscribe();
-      engine.dispose();
-      driveSyncEngineRef.current = null;
+      unsubscribeSync();
+      unsubscribeFlow();
     };
   }, []);
 
@@ -550,9 +544,11 @@ export default function App() {
   useEffect(() => {
     if (!didMountDriveSyncObserverRef.current) {
       didMountDriveSyncObserverRef.current = true;
-      return;
+      return () => {
+        didMountDriveSyncObserverRef.current = false;
+      };
     }
-    void driveSyncEngineRef.current?.notifyLocalDataChanged({
+    void driveSyncEngineRef.current.notifyLocalDataChanged({
       customQuestions,
       performanceMap,
       studentAttempts,
@@ -1281,6 +1277,8 @@ export default function App() {
                 <BackupSyncView
                   syncEngine={driveSyncEngineRef.current}
                   autoSyncState={driveSyncState}
+                  flowController={driveFlowControllerRef.current}
+                  flowState={driveFlowState}
                 />
               )}
             </div>
